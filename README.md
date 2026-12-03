@@ -1,5 +1,10 @@
 # Notetion
 
+<img width="1440" height="824" alt="notetion" src="https://github.com/user-attachments/assets/08042c3a-669b-40b0-b295-02d7d38ae057" />
+
+<img width="1440" height="824" alt="notetion-collab" src="https://github.com/user-attachments/assets/b4df7f77-1a2a-453d-af4a-c01fae32977e" />
+
+
 A **local-first** Notion-style notes app built with Tauri 2 + React + TypeScript + Yjs + Trystero.
 All data is stored in a local SQLite database (`notetion.db` in your OS app-data folder) with CRDT state (`Y.Doc`). Private notes stay 100% on your device; individual notes can be shared P2P via WebRTC (**zero external storage servers**).
 
