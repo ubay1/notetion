@@ -280,3 +280,42 @@ export const PageIcon = ({ icon }: { icon?: string }) =>
     <span className="nav-icon"><IconFile /></span>
   );
 
+export const IconBoard = () => (
+  <svg {...base}>
+    <rect x="3" y="3" width="18" height="18" rx="3" />
+    <path d="M8 7v10M12 7v5M16 7v7" />
+  </svg>
+);
+
+export const IconSpark = () => (
+  <svg {...base}>
+    <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z" />
+  </svg>
+);
+
+export const IconSun = () => (
+  <svg {...base}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+  </svg>
+);
+
+export const IconMoon = () => (
+  <svg {...base}>
+    <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+  </svg>
+);
+
+export const IconDiagram = () => (
+  <svg {...base}>
+    <rect x="3" y="3" width="7" height="6" rx="1" />
+    <rect x="14" y="15" width="7" height="6" rx="1" />
+    <path d="M6.5 9v9H14" />
+  </svg>
+);
+
+export const IconPencil = () => (
+  <svg {...base}>
+    <path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5z" />
+  </svg>
+);

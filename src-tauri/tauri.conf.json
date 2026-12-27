@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "title": "Notetion", "width": 1200, "height": 800, "minWidth": 700, "minHeight": 480 }
+      { "title": "Notetion", "width": 1200, "height": 800, "minWidth": 700, "minHeight": 480, "dragDropEnabled": false }
     ],
     "security": { "csp": null }
   },

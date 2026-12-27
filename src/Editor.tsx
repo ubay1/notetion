@@ -1,19 +1,32 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Block, BlockType, newBlock } from "./api";
+import { defaultBoard } from "./board";
+import { CopyImageButton } from "./copyImage";
+import DrawingBlock from "./Drawing";
+import { imageFiles, imageFileToSrc, pastedImages, resolveImage } from "./images";
+import KanbanBlock from "./Kanban";
+import { blockToMarkdown, markdownToBlocks } from "./markdown";
+import Mermaid, { MERMAID_SAMPLE, mermaidToPng } from "./Mermaid";
+import { MOD } from "./theme";
+import { dropLeadingText, escapeHtml, htmlToText, sanitizeHtml } from "./richtext";
 import {
   EmojiDisplay,
   IconAlert,
+  IconBoard,
   IconCalc,
   IconCheckSquare,
   IconChevron,
+  IconDiagram,
   IconEye,
   IconFlame,
   IconGrip,
   IconImage,
   IconLightbulb,
+  IconPencil,
   IconPlus,
   IconSearch,
   IconSmile,
+  IconSpark,
   IconTable,
   IconTimer,
   IconTrash,
@@ -103,6 +116,70 @@ const readHtml = (el: HTMLElement) => {
   return el.innerHTML.replace(/<div><br><\/div>/gi, "").replace(/<br>$/i, "");
 };
 
+/** Plain text of a fragment, with <br>, <hr> and block elements as line breaks. */
+const fragToText = (frag: DocumentFragment): string => {
+  let out = "";
+  const walk = (n: Node) => {
+    if (n.nodeType === Node.TEXT_NODE) {
+      out += n.textContent ?? "";
+    } else if (n.nodeName === "BR" || n.nodeName === "HR") {
+      out += "\n";
+    } else {
+      const isBlock = n.nodeName === "DIV" || n.nodeName === "P";
+      if (isBlock && out.length > 0 && !out.endsWith("\n")) out += "\n";
+      n.childNodes.forEach(walk);
+    }
+  };
+  frag.childNodes.forEach(walk);
+  return out;
+};
+
+/** Caret position under a point. Firefox only has the second, standard method. */
+const caretFromPoint = (x: number, y: number): Range | null => {
+  if (typeof document.caretRangeFromPoint === "function") return document.caretRangeFromPoint(x, y);
+  const pos = (document as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  }).caretPositionFromPoint?.(x, y);
+  if (!pos) return null;
+  const r = document.createRange();
+  r.setStart(pos.offsetNode, pos.offset);
+  r.collapse(true);
+  return r;
+};
+
+/** First and last rendered text line. The element's own box can be taller than its text (code blocks). */
+const edgeLines = (el: HTMLElement): { first: DOMRect; last: DOMRect } => {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const rects = Array.from(range.getClientRects()).filter((r) => r.height > 0);
+  if (!rects.length) return { first: el.getBoundingClientRect(), last: el.getBoundingClientRect() };
+  return {
+    first: rects.reduce((a, r) => (r.top < a.top ? r : a)),
+    last: rects.reduce((a, r) => (r.bottom > a.bottom ? r : a)),
+  };
+};
+
+/** HTML before and after the current selection (the selected part itself is left out). */
+const splitAtSelection = (el: HTMLElement): { head: string; tail: string } => {
+  const sel = window.getSelection();
+  if (!sel?.rangeCount || !el.contains(sel.anchorNode)) return { head: readHtml(el), tail: "" };
+  const r = sel.getRangeAt(0);
+  const part = (fromStart: boolean) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    if (fromStart) range.setEnd(r.startContainer, r.startOffset);
+    else range.setStart(r.endContainer, r.endOffset);
+    const d = document.createElement("div");
+    d.appendChild(range.cloneContents());
+    return (d.textContent ?? "").trim() === "" ? "" : d.innerHTML;
+  };
+  return { head: part(true), tail: part(false) };
+};
+
+/** Code blocks hold plain text, every other block holds HTML. */
+const convertText = (text: string, from: BlockType, to: BlockType) =>
+  from === "code" && to !== "code" ? escapeHtml(text) : from !== "code" && to === "code" ? htmlToText(text) : text;
+
 // ---------- uncontrolled contentEditable that syncs from props ----------
 interface EditableProps extends Omit<React.HTMLAttributes<HTMLDivElement>, "onInput"> {
   text: string;
@@ -113,14 +190,19 @@ interface EditableProps extends Omit<React.HTMLAttributes<HTMLDivElement>, "onIn
 }
 function Editable({ text, onText, placeholder, elRef, className, plain, ...rest }: EditableProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const applied = useRef<{ text: string; html: string } | null>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     if (plain) {
       if (readText(el) !== text) el.innerText = text;
     } else {
-      if (readHtml(el) !== text || (!text && el.innerHTML === "")) {
-        el.innerHTML = text || "<br>";
+      const cur = readHtml(el);
+      // Sanitizing can change the markup; don't re-apply (and lose the caret) when that is the only difference.
+      if (applied.current?.text === text && applied.current.html === cur && cur) return;
+      if (cur !== text || (!text && el.innerHTML === "")) {
+        el.innerHTML = sanitizeHtml(text) || "<br>";
+        applied.current = { text, html: readHtml(el) };
       }
     }
   });
@@ -142,9 +224,9 @@ function Editable({ text, onText, placeholder, elRef, className, plain, ...rest 
 }
 
 // ---------- block menu ----------
-type MenuId = BlockType | "now";
+type MenuId = BlockType | "now" | "ai" | "mermaid";
 
-const BLOCK_TYPES: { id: MenuId; group: "Basic" | "Power"; label: string; hint: string; icon: React.ReactNode }[] = [
+const BLOCK_TYPES: { id: MenuId; group: "Basic" | "Power"; label: string; hint: string; icon: React.ReactNode; keywords?: string }[] = [
   { id: "p", group: "Basic", label: "Text", hint: "Plain text", icon: "T" },
   { id: "h1", group: "Basic", label: "Heading 1", hint: "# ", icon: "H1" },
   { id: "h2", group: "Basic", label: "Heading 2", hint: "## ", icon: "H2" },
@@ -161,6 +243,10 @@ const BLOCK_TYPES: { id: MenuId; group: "Basic" | "Power"; label: string; hint: 
   { id: "code", group: "Basic", label: "Code", hint: "``` ", icon: "</>" },
   { id: "divider", group: "Basic", label: "Divider", hint: "---", icon: "—" },
   // Unique Notetion Power Blocks (not in Notion)
+  { id: "ai", group: "Power", label: "Ask AI", hint: `${MOD}J`, icon: <IconSpark />, keywords: "assistant claude agent cline chat" },
+  { id: "kanban", group: "Power", label: "Kanban Board", hint: "Lists & cards", icon: <IconBoard />, keywords: "trello board cards tasks" },
+  { id: "mermaid", group: "Power", label: "Mermaid Diagram", hint: "Code → diagram", icon: <IconDiagram />, keywords: "flowchart sequence chart graph erd gantt uml" },
+  { id: "excalidraw", group: "Power", label: "Excalidraw Drawing", hint: "Whiteboard", icon: <IconPencil />, keywords: "sketch draw canvas diagram" },
   { id: "calc", group: "Power", label: "Live Calculator", hint: "= math", icon: <IconCalc /> },
   { id: "pomodoro", group: "Power", label: "Pomodoro Timer", hint: "25m focus", icon: <IconTimer /> },
   { id: "habit", group: "Power", label: "Weekly Habit Tracker", hint: "7-day streak", icon: <IconFlame /> },
@@ -171,7 +257,7 @@ const BLOCK_TYPES: { id: MenuId; group: "Basic" | "Power"; label: string; hint: 
 
 const SHORTCUTS: [RegExp, BlockType][] = [
   [/^#\s/, "h1"], [/^##\s/, "h2"], [/^###\s/, "h3"],
-  [/^[-*]\s/, "bullet"], [/^1\.\s/, "number"], [/^\[\]\s/, "todo"],
+  [/^[-*]\s/, "bullet"], [/^1\.\s/, "number"], [/^\[\s?\]\s/, "todo"],
   [/^>>\s/, "toggle"], [/^>\s/, "quote"], [/^!!\s/, "warning"],
   [/^!\s/, "callout"], [/^=\s/, "calc"], [/^```\s?/, "code"],
 ];
@@ -239,7 +325,17 @@ const EMOJI_CATEGORIES: { id: string; label: string; iconD: string; emojis: stri
 ];
 
 const LIST_TYPES: BlockType[] = ["bullet", "number", "todo"];
-const NON_TEXT_TYPES: BlockType[] = ["divider", "table", "image"];
+const NON_TEXT_TYPES: BlockType[] = ["divider", "table", "image", "kanban", "excalidraw"];
+/** Blocks with nowhere to put the caret, including diagrams whose code is hidden. */
+const hasNoCaret = (b: Block) => {
+  if (b.type !== "code") return NON_TEXT_TYPES.includes(b.type);
+  const { lang, view } = parseCodeMeta(b.meta);
+  return lang === "mermaid" && view === "preview";
+};
+const HEADING_TYPES: BlockType[] = ["h1", "h2", "h3"];
+// Blocks whose text is free-form input ("- 5 + 3", "# token"), so Markdown shortcuts must not fire.
+const NO_SHORTCUT_TYPES: BlockType[] = ["code", "calc", "pomodoro", "habit", "progress", "secret"];
+const NEW_TABLE = JSON.stringify([["Column 1", "Column 2", "Column 3"], ["", "", ""], ["", "", ""]]);
 
 // ---------- Editor ----------
 interface Props {
@@ -247,10 +343,13 @@ interface Props {
   initialIcon: string;
   initialBlocks: Block[];
   remoteRev: number;
+  /** The latest remoteRev came from the AI assistant, so ⌘Z should be able to revert it. */
+  remoteUndoable: boolean;
+  onAskAi: (selection?: { blockIds: string[]; text?: string; preview: string }) => void;
   onSave: (title: string, icon: string, blocks: Block[]) => void;
 }
 
-export default function Editor({ initialTitle, initialIcon, initialBlocks, remoteRev, onSave }: Props) {
+export default function Editor({ initialTitle, initialIcon, initialBlocks, remoteRev, remoteUndoable, onAskAi, onSave }: Props) {
   const [title, setTitle] = useState(initialTitle);
   const [icon, setIcon] = useState(initialIcon);
   const [blocks, setBlocks] = useState<Block[]>(initialBlocks.length ? initialBlocks : [newBlock()]);
@@ -263,7 +362,26 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     start: number;
     end: number;
     text: string;
+    tablePos?: { row: number; col: number };
+    color?: string;
+    bg?: string;
+    font?: string;
   } | null>(null);
+  const [selSub, setSelSub] = useState<"color" | "font" | null>(null);
+  const [customFonts, setCustomFonts] = useState<{ name: string; url?: string }[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("notetion.customFonts") || "[]");
+      if (!Array.isArray(saved)) return [];
+      return saved
+        .map((x) => (typeof x === "string" ? { name: x } : x))
+        .filter((x): x is { name: string; url?: string } => Boolean(x && typeof x.name === "string" && x.name.trim()));
+    } catch {
+      return [];
+    }
+  });
+  const [newFontInput, setNewFontInput] = useState("");
+  const savedRangeRef = useRef<Range | null>(null);
+  const selTargetRef = useRef<HTMLElement | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
   const [blockMenu, setBlockMenu] = useState<{ id: string; x: number; y: number; colorOpen?: boolean } | null>(null);
@@ -280,6 +398,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
   const emojiPopRef = useRef<HTMLDivElement | null>(null);
   const blockMenuRef = useRef<HTMLDivElement | null>(null);
   const pendingFocus = useRef<{ id: string; offset: number; preventScroll?: boolean } | null>(null);
+  const openDrawing = useRef<string | null>(null);
   const pendingScroll = useRef<number | null>(null);
   const desiredCaretX = useRef<number | null>(null);
 
@@ -319,9 +438,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       prevSnap.current.blocks
         .filter((b) => selectedIdsRef.current.has(b.id))
         .map((b) => {
-          const d = document.createElement("div");
-          d.innerHTML = b.text;
-          return d.innerText;
+          return b.type === "code" ? b.text : htmlToText(b.text);
         })
         .join("\n");
 
@@ -345,7 +462,16 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     };
 
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(".draw-modal")) return; // the drawing editor has its own shortcuts and undo
+      // Inputs outside the note (search, AI chat, card details) keep their own keys and undo stack.
+      const field = document.activeElement as HTMLElement | null;
+      if (field?.matches("input, textarea, select") && (!field.closest(".editor") || field.closest("[data-native-undo]"))) return;
       if (selectedIdsRef.current.size > 0) {
+        if ((e.metaKey || e.ctrlKey) && e.key === "j") {
+          e.preventDefault();
+          e.stopPropagation(); // otherwise the shortcut would also toggle the panel
+          return askAboutSelection();
+        }
         if (e.key === "Escape") {
           e.preventDefault();
           setSelectedIds(new Set());
@@ -471,7 +597,8 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       desiredCaretX.current = null;
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
-      if (!target || target.closest(".handles, button, input, select, textarea, .sel-toolbar, .slash-menu, .emoji-pop, .table-block, .code-toolbar")) {
+      if (target?.closest(".multi-toolbar")) return; // its buttons act on the selection
+      if (!target || target.closest(".handles, button, input, select, textarea, .sel-toolbar, .slash-menu, .emoji-pop, .img-resizer, .image-placeholder, .table-block, .kanban-block, .drawing-block, .draw-modal, .overlay, .ai-panel, .code-toolbar")) {
         if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
         anchorId = null;
         return;
@@ -505,12 +632,93 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       crossed = false;
     };
 
+    // ---- images pasted or dropped anywhere on the page become image blocks ----
+    const insertImages = async (images: (File | string)[], targetId: string | null, replace = false) => {
+      // An unreadable image still gets a block, which then offers upload.
+      const metas = (await Promise.all(images.map(resolveImage))).map((src) => ({ src }));
+      const cur = prevSnap.current;
+      const bs = cur.blocks;
+      const at = targetId === "title" ? -1 : bs.findIndex((b) => b.id === targetId);
+      const target = bs[at];
+      let before = bs.slice(0, at + 1);
+      let after = bs.slice(at + 1);
+      if (at < 0 && targetId !== "title") [before, after] = [bs, []];
+      const made = metas.map((m) => ({ ...newBlock("image"), meta: JSON.stringify(m) }));
+      if (target?.type === "image" && (replace || !imageMeta(target.meta).src)) {
+        if (metas[0].src) made[0] = { ...target, meta: JSON.stringify({ ...imageMeta(target.meta), ...metas[0] }) };
+        else made.shift();
+        if (metas[0].src) before = before.slice(0, -1);
+      } else if (target?.type === "p" && !htmlToText(target.text).trim()) {
+        before = before.slice(0, -1);
+      }
+      if (!made.length) return;
+      pushHistory(cur, true);
+      skipHistoryOnce.current = true;
+      if (!after.length) {
+        after = [newBlock()];
+        focus(after[0].id, 0);
+      }
+      setBlocks([...before, ...made, ...after]);
+    };
+    /** The block an image should land on, or undefined if this spot isn't part of the note. */
+    const imageTarget = (e: Event): string | null | undefined => {
+      if (document.querySelector(".draw-modal")) return undefined;
+      const node = e.target as Node | null;
+      const el = node instanceof Element ? node : node?.parentElement;
+      if (!el || el.closest("input, textarea, .overlay, .ai-panel, .sidebar")) return undefined;
+      if (el.closest(".page-header") || titleRef.current?.contains(el)) return "title";
+      return el.closest<HTMLElement>("[data-block-id]")?.dataset.blockId ?? null;
+    };
+    const onPasteImage = (e: ClipboardEvent) => {
+      const found = e.clipboardData && imageTarget(e);
+      if (found === undefined || !e.clipboardData) return;
+      const el = e.target instanceof Element ? e.target : (e.target as Node).parentElement;
+      const targetId = found ?? [...selectedIdsRef.current].pop() ?? lastBlockId;
+      const images = pastedImages(e.clipboardData);
+      if (images.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        insertImages(images, targetId, !!el?.closest(".image-placeholder"));
+        return;
+      }
+      // Some webviews don't expose the picture and insert a bare <img> into the text, which would
+      // be stripped on save. Move those into blocks of their own.
+      const editable = el?.closest<HTMLElement>("[contenteditable]:not([contenteditable=false])");
+      if (!editable) return;
+      setTimeout(() => {
+        const stray = Array.from(editable.querySelectorAll("img"));
+        if (!stray.length) return;
+        const sources = stray.map((img) => img.src);
+        stray.forEach((img) => img.remove());
+        editable.dispatchEvent(new Event("input", { bubbles: true }));
+        insertImages(sources, targetId);
+      });
+    };
+    const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files") && !document.querySelector(".draw-modal");
+    const onDragOver = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const onDropImage = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); // otherwise the browser leaves the app to open the file
+      const found = imageTarget(e);
+      const images = imageFiles(e.dataTransfer!);
+      if (found === undefined || !images.length) return;
+      insertImages(images, found ?? blockIdAtY(e.clientY), !!(e.target as Element).closest?.(".image-placeholder"));
+    };
+
+    window.addEventListener("paste", onPasteImage, true);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDropImage, true);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("focusin", onFocusIn, true);
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", onPointerUp, true);
     return () => {
+      window.removeEventListener("paste", onPasteImage, true);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDropImage, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("focusin", onFocusIn, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
@@ -524,46 +732,90 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     const updateSel = () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || !sel.rangeCount) {
-        setSelMenu(null);
-        setTurnMenu((t) => (t === "sel" ? null : t));
+        if (!document.activeElement?.closest(".sel-toolbar")) {
+          setSelMenu(null);
+          setSelSub(null);
+          setTurnMenu((t) => (t === "sel" ? null : t));
+        }
         return;
       }
       const range = sel.getRangeAt(0);
       const selectedText = sel.toString();
       if (!selectedText.trim()) {
         setSelMenu(null);
+        setSelSub(null);
         return;
       }
       const startEl = (range.startContainer.nodeType === Node.TEXT_NODE
         ? range.startContainer.parentElement
-        : (range.startContainer as HTMLElement | null))?.closest<HTMLElement>(".block .editable.content");
+        : (range.startContainer as HTMLElement | null))?.closest<HTMLElement>(
+        ".block .editable.content, .block .editable.table-input",
+      );
       const endEl = (range.endContainer.nodeType === Node.TEXT_NODE
         ? range.endContainer.parentElement
-        : (range.endContainer as HTMLElement | null))?.closest<HTMLElement>(".block .editable.content");
+        : (range.endContainer as HTMLElement | null))?.closest<HTMLElement>(
+        ".block .editable.content, .block .editable.table-input",
+      );
       if (!startEl || startEl !== endEl) {
         setSelMenu(null);
+        setSelSub(null);
         return;
       }
       const blockEl = startEl.closest<HTMLElement>("[data-block-id]");
       const blockId = blockEl?.dataset.blockId;
       if (!blockId) {
         setSelMenu(null);
+        setSelSub(null);
         return;
       }
       const start = nodeLengthUpTo(startEl, range.startContainer, range.startOffset);
       const end = nodeLengthUpTo(startEl, range.endContainer, range.endOffset);
       if (start === end) {
         setSelMenu(null);
+        setSelSub(null);
         return;
       }
       const rect = range.getBoundingClientRect();
       if (!rect.width && !rect.height) {
         setSelMenu(null);
+        setSelSub(null);
         return;
       }
-      const x = Math.min(window.innerWidth - 190, Math.max(190, rect.left + rect.width / 2));
+      savedRangeRef.current = range.cloneRange();
+      selTargetRef.current = startEl;
+      const rowAttr = startEl.dataset.row;
+      const colAttr = startEl.dataset.col;
+      const tablePos =
+        rowAttr !== undefined && colAttr !== undefined
+          ? { row: Number(rowAttr), col: Number(colAttr) }
+          : undefined;
+      const x = Math.min(window.innerWidth - 220, Math.max(220, rect.left + rect.width / 2));
       const y = Math.max(12, rect.top - 48);
-      setSelMenu({ x, y, blockId, start: Math.min(start, end), end: Math.max(start, end), text: selectedText });
+      let foundColor = "";
+      let foundBg = "";
+      let foundFont = "";
+      let cur: HTMLElement | null =
+        range.startContainer.nodeType === Node.TEXT_NODE
+          ? range.startContainer.parentElement
+          : (range.startContainer as HTMLElement | null);
+      while (cur && cur !== startEl) {
+        if (!foundColor && cur.style?.color) foundColor = cur.style.color;
+        if (!foundBg && cur.style?.backgroundColor) foundBg = cur.style.backgroundColor;
+        if (!foundFont) foundFont = cur.style?.fontFamily || cur.getAttribute?.("face") || "";
+        cur = cur.parentElement;
+      }
+      setSelMenu({
+        x,
+        y,
+        blockId,
+        start: Math.min(start, end),
+        end: Math.max(start, end),
+        text: selectedText,
+        tablePos,
+        color: foundColor,
+        bg: foundBg,
+        font: foundFont,
+      });
     };
     document.addEventListener("selectionchange", updateSel);
     window.addEventListener("scroll", updateSel, true);
@@ -592,6 +844,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     if (remoteRev === 0) return;
     skipSave.current = true;
     const nextBlocks = initialBlocks.length ? initialBlocks : [newBlock()];
+    if (remoteUndoable) pushHistory(prevSnap.current, true);
     prevSnap.current = { title: initialTitle, icon: initialIcon, blocks: nextBlocks };
     setTitle(initialTitle);
     setIcon(initialIcon);
@@ -665,6 +918,14 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
 
   const focus = (id: string, offset = Infinity) => (pendingFocus.current = { id, offset });
 
+  /** Hand the selected blocks to the AI panel. */
+  const askAboutSelection = () => {
+    const picked = prevSnap.current.blocks.filter((b) => selectedIdsRef.current.has(b.id));
+    if (!picked.length) return;
+    onAskAi({ blockIds: picked.map((b) => b.id), preview: picked.map(blockToMarkdown).join("\n").slice(0, 600) });
+    setSelectedIds(new Set());
+  };
+
   const update = (id: string, patch: Partial<Block>) =>
     setBlocks((bs) => bs.map((b) => (b.id === id ? { ...b, ...patch } : b)));
 
@@ -674,81 +935,116 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
   };
 
   const setType = (b: Block, index: number, type: MenuId, text = "") => {
-    pushHistory(
-      {
-        title,
-        icon,
-        blocks: blocks.map((x) => (x.id === b.id && x.text.startsWith("/") ? { ...x, text: "" } : x)),
-      },
-      true,
-    );
+    const isCommand = b.type !== "code" && htmlToText(b.text).startsWith("/");
+    pushHistory({ title, icon, blocks: blocks.map((x) => (x.id === b.id && isCommand ? { ...x, text: "" } : x)) }, true);
     skipHistoryOnce.current = true;
+    if (type === "ai") {
+      update(b.id, { text });
+      onAskAi();
+      return;
+    }
     if (type === "now") {
       const stamp = new Date().toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-      update(b.id, { type: "p", text: stamp });
+      update(b.id, { type: "p", text: stamp, checked: undefined, meta: undefined });
       focus(b.id, stamp.length);
       return;
     }
-    if (type === "divider") {
-      const next = newBlock();
-      setBlocks((bs) => {
-        const copy = [...bs];
-        copy.splice(index, 1, { ...b, type: "divider", text: "" }, next);
-        return copy;
-      });
-      focus(next.id, 0);
-    } else if (type === "table") {
-      const defaultTable = JSON.stringify([
-        ["Column 1", "Column 2", "Column 3"],
-        ["", "", ""],
-        ["", "", ""],
-      ]);
-      if (index < blocks.length - 1) {
-        update(b.id, { type: "table", text: "", meta: defaultTable });
-      } else {
-        const next = newBlock();
-        setBlocks((bs) => {
-          const copy = [...bs];
-          copy.splice(index, 1, { ...b, type: "table", text: "", meta: defaultTable }, next);
-          return copy;
-        });
-      }
-    } else {
-      const defaultMeta =
-        type === "habit"
-          ? JSON.stringify([false, false, false, false, false, false, false])
-          : type === "progress"
-            ? "50"
-            : type === "toggle"
-              ? ""
-              : type === "code"
-                ? JSON.stringify({ lang: "javascript", theme: "dark" })
-                : undefined;
+    if (type === "mermaid") {
       update(b.id, {
-        type,
-        text,
-        checked: type === "todo" ? false : type === "toggle" ? true : undefined,
-        meta: defaultMeta,
+        type: "code",
+        text: convertText(text, b.type, "code") || MERMAID_SAMPLE,
+        checked: undefined,
+        meta: JSON.stringify({ lang: "mermaid", theme: "dark", view: "split" }),
       });
       focus(b.id, 0);
+      return;
     }
+    if (NON_TEXT_TYPES.includes(type)) {
+      const meta =
+        type === "table" ? NEW_TABLE : type === "kanban" ? JSON.stringify(defaultBoard()) : undefined;
+      // These blocks can't show text, so existing text stays in its own block above.
+      const hasText = text.trim() !== "";
+      const made: Block = hasText
+        ? { ...newBlock(type), meta }
+        : { ...b, type, text: "", checked: undefined, meta };
+      if (type === "excalidraw") openDrawing.current = made.id; // start drawing right away
+      const next = type === "divider" || index === blocks.length - 1 ? newBlock() : null;
+      setBlocks((bs) => {
+        const at = bs.findIndex((x) => x.id === b.id);
+        if (at < 0) return bs;
+        return [...bs.slice(0, at), ...(hasText ? [bs[at]] : []), made, ...(next ? [next] : []), ...bs.slice(at + 1)];
+      });
+      if (type === "divider" && next) focus(next.id, 0);
+      return;
+    }
+    const defaultMeta =
+      type === "habit"
+        ? JSON.stringify([false, false, false, false, false, false, false])
+        : type === "progress"
+          ? "50"
+          : type === "toggle"
+            ? ""
+            : type === "code"
+              ? JSON.stringify({ lang: "javascript", theme: "dark" })
+              : undefined;
+    update(b.id, {
+      type,
+      text: convertText(text, b.type, type),
+      checked: type === "todo" ? false : type === "toggle" ? true : undefined,
+      meta: defaultMeta,
+    });
+    focus(b.id, 0);
   };
 
   // ---- slash menu ----
+  const lastMenuKeyNavRef = useRef(0);
+  const [menuPos, setMenuPos] = useState<{ flipUp: boolean; maxH: number }>({ flipUp: false, maxH: 320 });
   const menuBlock = menu ? blocks.find((b) => b.id === menu.id) : undefined;
   const menuItems = useMemo(() => {
     if (!menuBlock) return [];
-    const q = menuBlock.text.slice(1).toLowerCase();
-    return BLOCK_TYPES.filter(
-      (t) => t.label.toLowerCase().includes(q) || t.id.includes(q) || t.group.toLowerCase().includes(q),
-    );
+    const q = htmlToText(menuBlock.text).slice(1).trim().toLowerCase();
+    return BLOCK_TYPES.filter((t) => `${t.label} ${t.id} ${t.group} ${t.keywords ?? ""}`.toLowerCase().includes(q));
   }, [menuBlock?.text]);
   useEffect(() => {
-    if (menu && (!menuBlock || !menuBlock.text.startsWith("/"))) setMenu(null);
+    if (menu && (!menuBlock || !htmlToText(menuBlock.text).startsWith("/"))) setMenu(null);
     else if (menu && menu.index >= menuItems.length && menuItems.length > 0) {
       setMenu({ ...menu, index: 0 });
     }
   }, [menuBlock?.text, menuItems.length]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => {
+      const el = (e.target as HTMLElement).closest<HTMLElement>("[data-block-id]");
+      if (el?.dataset.blockId !== menu.id) setMenu(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [menu?.id]);
+
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const updatePos = () => {
+      const el = refs.current.get(menu.id);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom - 8;
+      const spaceAbove = rect.top - 8;
+      const flipUp = spaceBelow < 320 && spaceAbove > spaceBelow;
+      const avail = flipUp ? spaceAbove : spaceBelow;
+      const nextMaxH = Math.min(320, Math.max(160, avail));
+      setMenuPos((prev) =>
+        prev.flipUp === flipUp && prev.maxH === nextMaxH ? prev : { flipUp, maxH: nextMaxH }
+      );
+    };
+    updatePos();
+    window.addEventListener("scroll", updatePos, { capture: true, passive: true });
+    window.addEventListener("resize", updatePos, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", updatePos, { capture: true });
+      window.removeEventListener("resize", updatePos);
+    };
+  }, [menu?.id]);
 
   const pickMenu = (id: MenuId) => {
     if (!menuBlock) return;
@@ -759,38 +1055,147 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
   // ---- input handling ----
   const onText = (b: Block, index: number, text: string, el?: HTMLDivElement) => {
     const plainText = el ? readText(el) : text;
-    if (b.type !== "code") {
+    const before = b.type === "code" ? b.text : htmlToText(b.text);
+    if (!NO_SHORTCUT_TYPES.includes(b.type)) {
       if (plainText === "---") return setType(b, index, "divider");
       for (const [re, type] of SHORTCUTS) {
-        if (re.test(plainText) && b.type !== type && (b.type === "p" || type !== "p")) {
-          return setType(b, index, type, plainText.replace(re, ""));
-        }
+        const m = plainText.match(re);
+        // Fire only when the prefix was just typed, so "1. Intro" can be a heading and "- x" can stay a quote.
+        if (!m || re.test(before) || b.type === type) continue;
+        if (HEADING_TYPES.includes(b.type) && !HEADING_TYPES.includes(type)) continue;
+        return setType(b, index, type, dropLeadingText(text, m[0].length));
       }
     }
     update(b.id, { text });
-    if (plainText.startsWith("/") && !menu) setMenu({ id: b.id, index: 0 });
+    // Not in code ("// comment"), and not again after Escape until the slash is retyped.
+    if (b.type !== "code" && plainText.startsWith("/") && !before.startsWith("/")) setMenu({ id: b.id, index: 0 });
+  };
+
+  const parseFontInput = (raw: string): { name: string; url?: string } | null => {
+    const val = raw.trim();
+    if (!val) return null;
+    if (/^https?:\/\//i.test(val)) {
+      try {
+        const u = new URL(val);
+        // Google Fonts CSS URL: ?family=Plus+Jakarta+Sans:wght@...
+        const fam = u.searchParams.get("family");
+        if (fam) {
+          const name = decodeURIComponent(fam.split(":")[0].replace(/\+/g, " ")).trim();
+          return { name, url: val };
+        }
+        // Fontshare / CDN CSS: ?f[]=satoshi@400,700
+        const fsFam = u.searchParams.get("f[]");
+        if (fsFam) {
+          const name = fsFam.split("@")[0].replace(/[-_]+/g, " ").trim();
+          return { name, url: val };
+        }
+        // Direct font file (.woff2, .woff, .ttf, .otf) or CSS file
+        const seg = u.pathname.split("/").filter(Boolean).pop() || "CustomFont";
+        const name = decodeURIComponent(seg.replace(/\.(woff2?|ttf|otf|css)$/i, "")).replace(/[-_]+/g, " ").trim() || "CustomFont";
+        return { name, url: val };
+      } catch {
+        return null;
+      }
+    }
+    return { name: val };
+  };
+
+  const loadFontEntry = (entry: { name: string; url?: string }) => {
+    const clean = entry.name.replace(/['"]/g, "").split(",")[0].trim();
+    if (!clean || ["default", "serif", "mono", "sans", "ui-monospace", "georgia"].includes(clean.toLowerCase())) return;
+    const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const url = entry.url;
+    if (url && /\.(woff2?|ttf|otf)(\?|$)/i.test(url)) {
+      const id = `ff-${slug}`;
+      if (document.getElementById(id)) return;
+      const style = document.createElement("style");
+      style.id = id;
+      style.textContent = `@font-face { font-family: "${clean}"; src: url("${url}"); font-display: swap; }`;
+      document.head.appendChild(style);
+      return;
+    }
+    const id = `gf-${slug}`;
+    if (document.getElementById(id)) return;
+    const link = document.createElement("link");
+    link.id = id;
+    link.rel = "stylesheet";
+    link.href = url || `https://fonts.googleapis.com/css2?family=${encodeURIComponent(clean)}:wght@400;500;600;700&display=swap`;
+    document.head.appendChild(link);
+  };
+
+  useEffect(() => {
+    ["Inter", "JetBrains Mono", "Playfair Display"].forEach((name) => loadFontEntry({ name }));
+    customFonts.forEach(loadFontEntry);
+  }, [customFonts]);
+
+  const PRESET_FONTS: { label: string; value: string }[] = [
+    { label: "Default", value: "" },
+    { label: "Sans (Inter)", value: '"Inter", -apple-system, sans-serif' },
+    { label: "Serif (Georgia)", value: 'Georgia, "Times New Roman", serif' },
+    { label: "Mono (Menlo)", value: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+    { label: "JetBrains Mono", value: '"JetBrains Mono", monospace' },
+    { label: "Playfair Display", value: '"Playfair Display", Georgia, serif' },
+    { label: "Casual / Comic", value: '"Chalkboard SE", "Comic Sans MS", cursive' },
+  ];
+
+  const restoreSel = (): { el: HTMLElement; sel: Selection; range: Range } | null => {
+    const el = selTargetRef.current || (selMenu ? refs.current.get(selMenu.blockId) ?? null : null);
+    if (!el) return null;
+    const sel = window.getSelection();
+    if (!sel) return null;
+    if ((sel.isCollapsed || !sel.rangeCount || !el.contains(sel.anchorNode)) && savedRangeRef.current) {
+      el.focus({ preventScroll: true });
+      sel.removeAllRanges();
+      sel.addRange(savedRangeRef.current);
+    }
+    if (!sel.rangeCount) return null;
+    return { el, sel, range: sel.getRangeAt(0) };
+  };
+
+  const commitSelHtml = (el: HTMLElement) => {
+    if (!selMenu) return;
+    const html = readHtml(el);
+    if (selMenu.tablePos) {
+      const { row, col } = selMenu.tablePos;
+      const b = blocks.find((x) => x.id === selMenu.blockId);
+      if (b) {
+        const td = parseTableData(b.meta);
+        td.rows = td.rows.map((r, ri) => (ri === row ? r.map((c, ci) => (ci === col ? html : c)) : r));
+        update(b.id, { meta: JSON.stringify(td) });
+      }
+    } else {
+      update(selMenu.blockId, { text: html });
+    }
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount) savedRangeRef.current = sel.getRangeAt(0).cloneRange();
   };
 
   const applyFormat = (cmd: "bold" | "italic" | "underline" | "strikeThrough" | "code") => {
-    if (!selMenu) return;
-    const el = refs.current.get(selMenu.blockId);
-    if (!el) return;
+    const ctx = restoreSel();
+    if (!ctx) return;
+    const { el, sel, range } = ctx;
     if (cmd === "code") {
-      const sel = window.getSelection();
-      if (sel && sel.rangeCount) {
-        const range = sel.getRangeAt(0);
-        const existingCode = (
-          range.commonAncestorContainer.nodeType === Node.TEXT_NODE
-            ? range.commonAncestorContainer.parentElement
-            : (range.commonAncestorContainer as HTMLElement)
-        )?.closest("code");
-        if (existingCode && el.contains(existingCode)) {
-          const parent = existingCode.parentNode!;
-          while (existingCode.firstChild) parent.insertBefore(existingCode.firstChild, existingCode);
-          parent.removeChild(existingCode);
+      const unwrapCode = (codeNode: Element) => {
+        const parent = codeNode.parentNode!;
+        while (codeNode.firstChild) parent.insertBefore(codeNode.firstChild, codeNode);
+        parent.removeChild(codeNode);
+      };
+      const ancestorCode = (
+        range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+          ? range.commonAncestorContainer.parentElement
+          : (range.commonAncestorContainer as HTMLElement)
+      )?.closest("code");
+      if (ancestorCode && el.contains(ancestorCode)) {
+        unwrapCode(ancestorCode);
+      } else {
+        const intersecting = Array.from(el.querySelectorAll("code")).filter((c) => range.intersectsNode(c));
+        if (intersecting.length > 0) {
+          intersecting.forEach(unwrapCode);
         } else {
+          const frag = range.extractContents();
+          frag.querySelectorAll("code").forEach(unwrapCode);
           const codeEl = document.createElement("code");
-          codeEl.appendChild(range.extractContents());
+          codeEl.appendChild(frag);
           range.insertNode(codeEl);
           const newRange = document.createRange();
           newRange.selectNodeContents(codeEl);
@@ -801,30 +1206,92 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     } else {
       document.execCommand(cmd, false);
     }
-    update(selMenu.blockId, { text: readHtml(el) });
+    commitSelHtml(el);
+  };
+
+  const applyInlineColor = (kind: "color" | "bg", val: string) => {
+    const ctx = restoreSel();
+    if (!ctx) return;
+    const { el, range } = ctx;
+    const codeNode = (
+      range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+        ? range.commonAncestorContainer.parentElement
+        : (range.commonAncestorContainer as HTMLElement)
+    )?.closest("code") as HTMLElement | null;
+    if (codeNode && el.contains(codeNode)) {
+      if (kind === "color") codeNode.style.color = val || "";
+      else codeNode.style.backgroundColor = val || "";
+    } else if (val) {
+      document.execCommand("styleWithCSS", false, "true");
+      document.execCommand(kind === "color" ? "foreColor" : "hiliteColor", false, val);
+    } else {
+      document.execCommand("removeFormat", false);
+    }
+    commitSelHtml(el);
+    setSelMenu((m) => (m ? { ...m, [kind]: val } : m));
+  };
+
+  const normColor = (c?: string) => {
+    if (!c) return "";
+    const d = document.createElement("span");
+    d.style.color = c;
+    return d.style.color.replace(/\s+/g, "");
+  };
+
+  const applyInlineFont = (font: string) => {
+    try {
+      const ctx = restoreSel();
+      if (!ctx) return;
+      const { el, range } = ctx;
+      if (!font) {
+        const unwrapFont = (node: HTMLElement) => {
+          node.style.fontFamily = "";
+          if (node.tagName === "FONT") node.removeAttribute("face");
+          if (!node.getAttribute("style")?.trim() && node.attributes.length === 0) {
+            const p = node.parentNode;
+            if (p) {
+              while (node.firstChild) p.insertBefore(node.firstChild, node);
+              p.removeChild(node);
+            }
+          }
+        };
+        const anc = (
+          range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+            ? range.commonAncestorContainer.parentElement
+            : (range.commonAncestorContainer as HTMLElement)
+        )?.closest("span[style*='font-family'], font[face]") as HTMLElement | null;
+        if (anc && el.contains(anc)) unwrapFont(anc);
+        el.querySelectorAll<HTMLElement>("span[style*='font-family'], font[face]").forEach((n) => {
+          if (range.intersectsNode(n)) unwrapFont(n);
+        });
+      } else {
+        document.execCommand("styleWithCSS", false, "true");
+        document.execCommand("fontName", false, font);
+      }
+      commitSelHtml(el);
+      setSelMenu((m) => (m ? { ...m, font } : m));
+    } catch {
+      // ignore invalid range errors
+    }
   };
 
   const onPaste = (e: React.ClipboardEvent<HTMLDivElement>, b: Block) => {
     if (b.type === "code") return;
-    const imgItem = Array.from(e.clipboardData.items || []).find((it) => it.type.startsWith("image/"));
-    if (imgItem) {
-      const file = imgItem.getAsFile();
-      if (file) {
-        e.preventDefault();
-        readImageAsDataUrl(file, (src) => {
-          const meta = JSON.stringify({ src });
-          if (!readText(e.currentTarget)) {
-            update(b.id, { type: "image", text: "", meta });
-          } else {
-            const idx = blocks.findIndex((x) => x.id === b.id);
-            if (idx >= 0) insertAfter(idx, { ...newBlock("image"), meta });
-          }
-        });
-        return;
-      }
-    }
+    const el = e.currentTarget;
     const plain = e.clipboardData.getData("text/plain");
     if (!plain) return;
+    // A fenced code block (say, a Mermaid diagram from an AI chat) becomes a code block, not loose lines.
+    if (/^\s*```[^`]*\n```\s*$/.test(plain.replace(/\r\n?/g, "\n"))) {
+      e.preventDefault();
+      const made = markdownToBlocks(plain);
+      const replace = b.type === "p" && !readText(el);
+      setBlocks((bs) => {
+        const idx = bs.findIndex((x) => x.id === b.id);
+        return idx < 0 ? bs : [...bs.slice(0, replace ? idx : idx + 1), ...made, ...bs.slice(idx + 1)];
+      });
+      focus(made[0].id);
+      return;
+    }
     const lines = plain
       .replace(/\r\n?/g, "\n")
       .split(/\n+/)
@@ -835,20 +1302,16 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       document.execCommand("insertText", false, plain.replace(/\r\n?/g, " "));
       return;
     }
-    const el = e.currentTarget;
-    const text = readText(el);
-    const at = caretOffset(el);
-    const before = text.slice(0, at);
-    const after = text.slice(at);
+    const { head: before, tail: after } = splitAtSelection(el);
     const extraBlocks = lines.slice(1).map((line, idx) =>
-      newBlock("p", idx === lines.length - 2 ? line + after : line),
+      newBlock("p", escapeHtml(line) + (idx === lines.length - 2 ? after : "")),
     );
     const lastBlock = extraBlocks[extraBlocks.length - 1];
     const lastOffset = lines[lines.length - 1].length;
     setBlocks((bs) => {
       const idx = bs.findIndex((x) => x.id === b.id);
       if (idx < 0) return bs;
-      const head = { ...bs[idx], text: before + lines[0] };
+      const head = { ...bs[idx], text: before + escapeHtml(lines[0]) };
       return [...bs.slice(0, idx), head, ...extraBlocks, ...bs.slice(idx + 1)];
     });
     focus(lastBlock.id, lastOffset);
@@ -859,9 +1322,9 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     const el = e.currentTarget;
 
     if (menu && menu.id === b.id && menuItems.length) {
-      if (e.key === "ArrowDown") { e.preventDefault(); return setMenu({ ...menu, index: (menu.index + 1) % menuItems.length }); }
-      if (e.key === "ArrowUp") { e.preventDefault(); return setMenu({ ...menu, index: (menu.index - 1 + menuItems.length) % menuItems.length }); }
-      if (e.key === "Enter") { e.preventDefault(); return pickMenu(menuItems[menu.index].id); }
+      if (e.key === "ArrowDown") { e.preventDefault(); lastMenuKeyNavRef.current = Date.now(); return setMenu({ ...menu, index: (menu.index + 1) % menuItems.length }); }
+      if (e.key === "ArrowUp") { e.preventDefault(); lastMenuKeyNavRef.current = Date.now(); return setMenu({ ...menu, index: (menu.index - 1 + menuItems.length) % menuItems.length }); }
+      if (e.key === "Enter") { e.preventDefault(); return pickMenu((menuItems[menu.index] ?? menuItems[0]).id); }
       if (e.key === "Escape") { e.preventDefault(); return setMenu(null); }
     }
 
@@ -886,33 +1349,9 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
         return setType(b, index, "p");
       }
       const nextType: BlockType = LIST_TYPES.includes(b.type) ? b.type : "p";
-      let headText: string;
-      let tailText: string;
-      if (b.type === "code") {
-        const at = caretOffset(el);
-        headText = plainText.slice(0, at);
-        tailText = "";
-      } else {
-        const sel = window.getSelection();
-        if (sel && sel.rangeCount) {
-          const r = sel.getRangeAt(0);
-          const beforeRange = document.createRange();
-          beforeRange.selectNodeContents(el);
-          beforeRange.setEnd(r.startContainer, r.startOffset);
-          const afterRange = document.createRange();
-          afterRange.selectNodeContents(el);
-          afterRange.setStart(r.startContainer, r.startOffset);
-          const d1 = document.createElement("div");
-          d1.appendChild(beforeRange.cloneContents());
-          const d2 = document.createElement("div");
-          d2.appendChild(afterRange.cloneContents());
-          headText = d1.innerHTML;
-          tailText = d2.innerHTML;
-        } else {
-          headText = readHtml(el);
-          tailText = "";
-        }
-      }
+      // ⌘Enter leaves a code block; everywhere else Enter splits at the caret.
+      const { head: headText, tail: tailText } =
+        b.type === "code" ? { head: plainText, tail: "" } : splitAtSelection(el);
       const nb = newBlock(nextType, tailText);
       if (nextType === "todo") nb.checked = false;
       if (LIST_TYPES.includes(nextType) && b.indent) nb.indent = b.indent;
@@ -932,19 +1371,20 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
         const nextIndent = (b.indent ?? 0) - 1;
         return update(b.id, { indent: nextIndent || undefined });
       }
-      if (b.type !== "p") { e.preventDefault(); return update(b.id, { type: "p", meta: undefined, checked: undefined }); }
+      if (b.type !== "p") { e.preventDefault(); return update(b.id, { type: "p", text: convertText(b.text, b.type, "p"), meta: undefined, checked: undefined }); }
       if (index === 0) return;
       e.preventDefault();
       const prev = blocks[index - 1];
-      if (NON_TEXT_TYPES.includes(prev.type)) {
-        setBlocks((bs) => bs.filter((x) => x.id !== prev.id));
-        return focus(b.id, 0);
+      if (hasNoCaret(prev)) {
+        // Select it first: one stray Backspace must not wipe out a whole table or board.
+        el.blur();
+        return setSelectedIds(new Set([prev.id]));
       }
       const prevEl = refs.current.get(prev.id);
       const prevLen = prevEl ? readText(prevEl).length : prev.text.length;
       const curHtml = readHtml(el);
       setBlocks((bs) =>
-        bs.filter((x) => x.id !== b.id).map((x) => (x.id === prev.id ? { ...x, text: x.text + curHtml } : x)),
+        bs.filter((x) => x.id !== b.id).map((x) => (x.id === prev.id ? { ...x, text: x.text + convertText(curHtml, "p", x.type) } : x)),
       );
       return focus(prev.id, prevLen);
     }
@@ -958,40 +1398,57 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       }
     };
 
-    const caretRect = (target: HTMLElement) => {
+    // Null where the browser reports no position: on empty lines and after a trailing line break.
+    const caretRect = (): DOMRect | null => {
       const sel = window.getSelection();
-      if (sel && sel.rangeCount) {
-        const r = sel.getRangeAt(0).cloneRange();
-        r.collapse(true);
-        const rects = r.getClientRects();
-        if (rects.length && rects[0].height > 0) return rects[0];
-      }
-      return target.getBoundingClientRect();
+      if (!sel?.rangeCount) return null;
+      const r = sel.getRangeAt(0).cloneRange();
+      r.collapse(true);
+      return Array.from(r.getClientRects()).find((x) => x.height > 0) ?? null;
     };
 
     const onBoundaryLine = (target: HTMLElement, dir: -1 | 1) => {
-      if (readText(target) === "") return true;
-      const cr = caretRect(target);
-      const er = target.getBoundingClientRect();
-      const cs = getComputedStyle(target);
-      const pt = parseFloat(cs.paddingTop) || 0;
-      const pb = parseFloat(cs.paddingBottom) || 0;
-      return dir === -1 ? cr.top - (er.top + pt) < 10 : er.bottom - pb - cr.bottom < 10;
+      const sel = window.getSelection();
+      if (!sel?.rangeCount || readText(target) === "") return true;
+      const caret = sel.getRangeAt(0);
+      const side = document.createRange();
+      side.selectNodeContents(target);
+      if (dir === -1) side.setEnd(caret.startContainer, caret.startOffset);
+      else side.setStart(caret.endContainer, caret.endOffset);
+      // The very last line break only ends the last line; there is no line to move to after it.
+      const text = dir === -1 ? fragToText(side.cloneContents()) : fragToText(side.cloneContents()).replace(/\n$/, "");
+      if (text.includes("\n")) return false;
+      // No hard line break on that side, but the line can still be soft-wrapped.
+      if (!text) return true;
+      const { first, last } = edgeLines(target);
+      // No position but text only on this side: the caret is at the opposite end of the block.
+      const cr = caretRect() ?? (dir === -1 ? last : first);
+      return dir === -1 ? cr.top - first.top < 10 : last.bottom - cr.bottom < 10;
     };
 
     const focusAtVisualX = (target: HTMLElement, xCoord: number, dir: -1 | 1) => {
-      target.focus();
+      target.focus({ preventScroll: true });
       if (readText(target) === "") {
         setCaret(target, 0);
         return;
       }
+      // Bring the line we are entering into view first; hidden text can't be hit-tested.
+      const area = target.closest<HTMLElement>(".code-editor-area");
+      if (area) area.scrollTop = dir === -1 ? area.scrollHeight : 0;
+      const lineY = () => {
+        const { first, last } = edgeLines(target);
+        const line = dir === -1 ? last : first;
+        return line.top + line.height / 2;
+      };
+      let y = lineY();
+      const main = target.closest<HTMLElement>(".main");
+      if (main && (y < 70 || y > window.innerHeight - 30)) {
+        main.scrollTop += y - (y < 70 ? 120 : window.innerHeight - 80);
+        y = lineY();
+      }
       const rect = target.getBoundingClientRect();
-      const cs = getComputedStyle(target);
-      const pt = parseFloat(cs.paddingTop) || 0;
-      const pb = parseFloat(cs.paddingBottom) || 0;
       const x = Math.min(rect.right - 2, Math.max(rect.left + 2, xCoord));
-      const y = dir === -1 ? rect.bottom - pb - 8 : rect.top + pt + 8;
-      const r = document.caretRangeFromPoint?.(x, y);
+      const r = caretFromPoint(x, y);
       if (r && target.contains(r.startContainer)) {
         const sel = window.getSelection();
         if (sel) {
@@ -1005,8 +1462,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
 
     if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (onBoundaryLine(el, -1)) {
-        const cr = caretRect(el);
-        const x = desiredCaretX.current ?? cr.left;
+        const x = desiredCaretX.current ?? (caretRect() ?? el.getBoundingClientRect()).left;
         desiredCaretX.current = x;
         const p = editableNeighbor(-1);
         e.preventDefault();
@@ -1016,8 +1472,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     }
     if (e.key === "ArrowDown" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (onBoundaryLine(el, 1)) {
-        const cr = caretRect(el);
-        const x = desiredCaretX.current ?? cr.left;
+        const x = desiredCaretX.current ?? (caretRect() ?? el.getBoundingClientRect()).left;
         desiredCaretX.current = x;
         const n = editableNeighbor(1);
         if (n) {
@@ -1151,7 +1606,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === "ArrowDown") {
               e.preventDefault();
-              const firstEditable = blocks.find((b) => !NON_TEXT_TYPES.includes(b.type));
+              const firstEditable = blocks.find((b) => !hasNoCaret(b));
               if (firstEditable && e.key === "ArrowDown") return setCaret(refs.current.get(firstEditable.id)!, 0);
               const nb = newBlock();
               setBlocks((bs) => [nb, ...bs]);
@@ -1175,10 +1630,27 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
             }
           }
           const num = numCounts[lvl] || 1;
+          // Tables, boards, images and dividers have no text line of their own, so two in a row
+          // (or one at the top of the page) would leave nowhere to put the caret.
+          const noText = hasNoCaret(b);
+          const gapAbove = noText && (i === 0 || hasNoCaret(blocks[i - 1]));
           return (
+            <Fragment key={b.id}>
+            {gapAbove && (
+              <button className="block-gap" title="Add text here" onClick={() => insertAfter(i - 1, newBlock())}>
+                <span>+ Add text</span>
+              </button>
+            )}
             <div
-              key={b.id}
               data-block-id={b.id}
+              onKeyDownCapture={(e) => {
+                // ⌘Enter / Ctrl+Enter leaves a table, board or image and starts a line below it.
+                if (!noText || e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
+                if (!e.currentTarget.contains(e.target as Node)) return; // card dialog
+                e.preventDefault();
+                e.stopPropagation();
+                insertAfter(i, newBlock());
+              }}
               style={{
                 marginLeft: lvl ? lvl * 24 : undefined,
                 color: b.color || undefined,
@@ -1206,6 +1678,15 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                 <TableBlock block={b} onChange={(meta) => update(b.id, { meta })} />
               ) : b.type === "image" ? (
                 <ImageBlock block={b} onChange={(meta) => update(b.id, { meta })} />
+              ) : b.type === "excalidraw" ? (
+                <DrawingBlock
+                  meta={b.meta}
+                  startOpen={openDrawing.current === b.id}
+                  onOpened={() => (openDrawing.current = null)}
+                  onChange={(meta) => update(b.id, { meta })}
+                />
+              ) : b.type === "kanban" ? (
+                <KanbanBlock meta={b.meta} onChange={(meta) => update(b.id, { meta })} />
               ) : b.type === "code" ? (
                 <CodeBlock
                   block={b}
@@ -1229,7 +1710,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                       placeholder={PLACEHOLDER.toggle}
                       elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                       onText={(t, el) => onText(b, i, t, el)}
-                      onKeyDown={(e) => onKeyDown(e, b, i)}
+                      onKeyDown={(e) => onKeyDown(e, b, i)} onPaste={(e) => onPaste(e, b)}
                     />
                   </div>
                   {b.checked && (
@@ -1251,17 +1732,17 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                     placeholder={PLACEHOLDER.calc}
                     elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                     onText={(t, el) => onText(b, i, t, el)}
-                    onKeyDown={(e) => onKeyDown(e, b, i)}
+                    onKeyDown={(e) => onKeyDown(e, b, i)} onPaste={(e) => onPaste(e, b)}
                   />
                   <span
                     className="calc-result"
                     title="Click to copy result"
                     onClick={() => {
-                      const r = evalMath(b.text);
+                      const r = evalMath(htmlToText(b.text));
                       if (r !== null) navigator.clipboard.writeText(String(r));
                     }}
                   >
-                    {formatMathResult(b.text)}
+                    {formatMathResult(htmlToText(b.text))}
                   </span>
                 </div>
               ) : b.type === "pomodoro" ? (
@@ -1270,10 +1751,12 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                   elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                   onText={(t, el) => onText(b, i, t, el)}
                   onKeyDown={(e) => onKeyDown(e, b, i)}
+                  onPaste={(e) => onPaste(e, b)}
                 />
               ) : b.type === "habit" ? (
                 <HabitBlock
                   block={b}
+                  onPaste={(e) => onPaste(e, b)}
                   elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                   onText={(t, el) => onText(b, i, t, el)}
                   onKeyDown={(e) => onKeyDown(e, b, i)}
@@ -1287,7 +1770,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                     placeholder={PLACEHOLDER.progress}
                     elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                     onText={(t, el) => onText(b, i, t, el)}
-                    onKeyDown={(e) => onKeyDown(e, b, i)}
+                    onKeyDown={(e) => onKeyDown(e, b, i)} onPaste={(e) => onPaste(e, b)}
                   />
                   <input
                     type="range"
@@ -1306,7 +1789,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                     placeholder={PLACEHOLDER.secret}
                     elRef={(el) => (el ? refs.current.set(b.id, el) : refs.current.delete(b.id))}
                     onText={(t, el) => onText(b, i, t, el)}
-                    onKeyDown={(e) => onKeyDown(e, b, i)}
+                    onKeyDown={(e) => onKeyDown(e, b, i)} onPaste={(e) => onPaste(e, b)}
                   />
                   <button
                     className="ghost icon-btn"
@@ -1343,7 +1826,14 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
               )}
 
               {menu?.id === b.id && menuItems.length > 0 && (
-                <div className="slash-menu">
+                <div
+                  className="slash-menu"
+                  style={
+                    menuPos.flipUp
+                      ? { top: "auto", bottom: "100%", marginBottom: 4, maxHeight: menuPos.maxH }
+                      : { maxHeight: menuPos.maxH }
+                  }
+                >
                   {menuItems.map((t, mi) => {
                     const prevGroup = mi > 0 ? menuItems[mi - 1].group : null;
                     return (
@@ -1360,7 +1850,11 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                             }
                           }}
                           className={`menu-item ${mi === menu.index ? "active" : ""}`}
-                          onMouseEnter={() => setMenu({ ...menu, index: mi })}
+                          onMouseMove={() => {
+                            if (Date.now() - lastMenuKeyNavRef.current > 150 && menu.index !== mi) {
+                              setMenu({ ...menu, index: mi });
+                            }
+                          }}
                           onMouseDown={(e) => { e.preventDefault(); pickMenu(t.id); }}
                         >
                           <span className="menu-icon">{t.icon}</span>
@@ -1373,6 +1867,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                 </div>
               )}
             </div>
+            </Fragment>
           );
         })}
         <div
@@ -1394,15 +1889,35 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
             style={{ left: selMenu.x, top: selMenu.y }}
             onMouseDown={(e) => e.preventDefault()}
           >
-            <button
-              className={`turn-btn ${turnMenu === "sel" ? "active" : ""}`}
-              title="Turn into"
-              onClick={() => setTurnMenu((t) => (t === "sel" ? null : "sel"))}
-            >
-              <span>{curLabel}</span>
-              <span className="turn-caret">▾</span>
-            </button>
-            <span className="sel-sep" />
+            {/* In a table cell this would convert, and so destroy, the whole table. */}
+            {!selMenu.tablePos && (
+              <>
+                <button
+                  className={`turn-btn ${turnMenu === "sel" ? "active" : ""}`}
+                  title="Turn into"
+                  onClick={() => setTurnMenu((t) => (t === "sel" ? null : "sel"))}
+                >
+                  <span>{curLabel}</span>
+                  <span className="turn-caret">▾</span>
+                </button>
+                <span className="sel-sep" />
+              </>
+            )}
+            {curBlock?.type !== "secret" && (
+              <>
+                <button
+                  className="turn-btn"
+                  title="Ask AI about the selection"
+                  onClick={() => {
+                    onAskAi({ blockIds: [selMenu.blockId], text: selMenu.text, preview: selMenu.text });
+                    setSelMenu(null);
+                  }}
+                >
+                  <IconSpark /> <span>Ask AI</span>
+                </button>
+                <span className="sel-sep" />
+              </>
+            )}
             <button title="Bold (⌘B)" onClick={() => applyFormat("bold")}><b>B</b></button>
             <button title="Italic (⌘I)" onClick={() => applyFormat("italic")}><i>I</i></button>
             <button title="Underline (⌘U)" onClick={() => applyFormat("underline")}><u>U</u></button>
@@ -1410,19 +1925,213 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
             <button title="Inline code" onClick={() => applyFormat("code")}>&lt;/&gt;</button>
             <span className="sel-sep" />
             <button
+              className={selSub === "color" ? "active" : ""}
+              title="Text & Background Color"
+              onClick={() => {
+                setTurnMenu(null);
+                setSelSub((s) => (s === "color" ? null : "color"));
+              }}
+            >
+              ◐
+            </button>
+            <button
+              className={`turn-btn ${selSub === "font" ? "active" : ""}`}
+              title="Font family"
+              onClick={() => {
+                setTurnMenu(null);
+                setSelSub((s) => (s === "font" ? null : "font"));
+              }}
+            >
+              <span>Aa</span>
+              <span className="turn-caret">▾</span>
+            </button>
+            <span className="sel-sep" />
+            <button
               title="Copy selected text"
               onClick={() => {
                 navigator.clipboard.writeText(selMenu.text);
                 setSelMenu(null);
+                setSelSub(null);
                 setTurnMenu(null);
               }}
             >
               Copy
             </button>
-            {turnMenu === "sel" && curBlock && (
+            {selSub === "color" && (() => {
+              const curTextNorm = normColor(selMenu.color);
+              const curBgNorm = normColor(selMenu.bg);
+              const isPresetText = !curTextNorm || TABLE_TEXT_COLORS.some((c) => normColor(c.value) === curTextNorm);
+              const isPresetBg = !curBgNorm || TABLE_BG_COLORS.some((c) => normColor(c.value) === curBgNorm);
+              return (
+                <div className="sel-sub-pop" onMouseDown={(e) => e.stopPropagation()}>
+                  <div className="table-pop-label">Text color</div>
+                  <div className="table-swatches">
+                    {TABLE_TEXT_COLORS.map((c) => {
+                      const active = (!curTextNorm && !c.value) || (!!c.value && curTextNorm === normColor(c.value));
+                      return (
+                        <button
+                          key={c.id}
+                          title={c.label}
+                          className={`swatch ${active ? "active" : ""}`}
+                          style={{ color: c.value || "var(--text)" }}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => applyInlineColor("color", c.value)}
+                        >
+                          A
+                        </button>
+                      );
+                    })}
+                    <label
+                      className={`swatch custom-color-swatch ${!isPresetText ? "active" : ""}`}
+                      title="Custom text color"
+                    >
+                      <span>+</span>
+                      <input
+                        type="color"
+                        defaultValue="#ffffff"
+                        onChange={(e) => applyInlineColor("color", e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="table-pop-label">Background</div>
+                  <div className="table-swatches">
+                    {TABLE_BG_COLORS.map((c) => {
+                      const active = (!curBgNorm && !c.value) || (!!c.value && curBgNorm === normColor(c.value));
+                      return (
+                        <button
+                          key={c.id}
+                          title={c.label}
+                          className={`swatch bg-swatch ${active ? "active" : ""}`}
+                          style={{ backgroundColor: c.value || "transparent" }}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => applyInlineColor("bg", c.value)}
+                        >
+                          {!c.value ? "∅" : null}
+                        </button>
+                      );
+                    })}
+                    <label
+                      className={`swatch custom-color-swatch ${!isPresetBg ? "active" : ""}`}
+                      title="Custom background color"
+                    >
+                      <span>+</span>
+                      <input
+                        type="color"
+                        defaultValue="#2383e2"
+                        onChange={(e) => applyInlineColor("bg", e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })()}
+            {selSub === "font" && (() => {
+              const normFont = (f?: string) => (f || "").replace(/['"\s]+/g, "").toLowerCase();
+              const curFontNorm = normFont(selMenu.font);
+              const isFontActive = (val: string) => {
+                if (!val) return !curFontNorm;
+                const first = normFont(val.split(",")[0]);
+                return !!curFontNorm && (curFontNorm === normFont(val) || curFontNorm.startsWith(first));
+              };
+              const addAndApplyFont = () => {
+                const parsed = parseFontInput(newFontInput);
+                if (!parsed) return;
+                loadFontEntry(parsed);
+                const next = [
+                  ...customFonts.filter((x) => x.name.toLowerCase() !== parsed.name.toLowerCase()),
+                  parsed,
+                ];
+                setCustomFonts(next);
+                localStorage.setItem("notetion.customFonts", JSON.stringify(next));
+                applyInlineFont(`"${parsed.name}", sans-serif`);
+                setNewFontInput("");
+                setSelSub(null);
+              };
+              const removeCustomFont = (name: string) => {
+                const next = customFonts.filter((x) => x.name !== name);
+                setCustomFonts(next);
+                localStorage.setItem("notetion.customFonts", JSON.stringify(next));
+              };
+              return (
+                <div className="sel-sub-pop font-pop" onMouseDown={(e) => e.stopPropagation()}>
+                  <div className="table-pop-label">Font family</div>
+                  <div className="font-list">
+                    {PRESET_FONTS.map((f) => {
+                      const active = isFontActive(f.value);
+                      return (
+                        <button
+                          key={f.label}
+                          className={`font-item ${active ? "active" : ""}`}
+                          style={{ fontFamily: f.value || "inherit" }}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            applyInlineFont(f.value);
+                            setSelSub(null);
+                          }}
+                        >
+                          <span>{f.label}</span>
+                          {active && <span className="font-check">✓</span>}
+                        </button>
+                      );
+                    })}
+                    {customFonts.map((cf) => {
+                      const cfVal = `"${cf.name}", sans-serif`;
+                      const active = isFontActive(cfVal);
+                      return (
+                        <div key={cf.name} className="font-custom-row">
+                          <button
+                            className={`font-item ${active ? "active" : ""}`}
+                            style={{ fontFamily: cfVal }}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              loadFontEntry(cf);
+                              applyInlineFont(cfVal);
+                              setSelSub(null);
+                            }}
+                          >
+                            <span>{cf.name}</span>
+                            {active && <span className="font-check">✓</span>}
+                          </button>
+                          <button
+                            className="ghost danger font-del"
+                            title="Remove font"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => removeCustomFont(cf.name)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="font-add-row">
+                    <input
+                      className="emoji-search"
+                      placeholder="Paste Google Font / CSS / .woff2 URL…"
+                      value={newFontInput}
+                      onChange={(e) => setNewFontInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addAndApplyFont();
+                        }
+                      }}
+                    />
+                    <button
+                      className="ghost"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={addAndApplyFont}
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+            {turnMenu === "sel" && curBlock && !selMenu.tablePos && (
               <div className="slash-menu turn-dropdown">
-                {BLOCK_TYPES.map((t, mi) => {
-                  const prevGroup = mi > 0 ? BLOCK_TYPES[mi - 1].group : null;
+                {BLOCK_TYPES.filter((t) => t.id !== "now" && t.id !== "ai").map((t, mi, arr) => {
+                  const prevGroup = mi > 0 ? arr[mi - 1].group : null;
                   return (
                     <div key={t.id}>
                       {t.group !== prevGroup && (
@@ -1461,6 +2170,10 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
             e.stopPropagation();
           }}
         >
+          <button className="turn-btn" title={`Add the selected blocks to the AI chat (${MOD}J)`} onClick={askAboutSelection}>
+            <IconSpark /> <span>Ask AI</span>
+          </button>
+          <span className="sel-sep" />
           <button
             className={`turn-btn ${turnMenu === "multi" ? "active" : ""}`}
             title="Turn selected blocks into…"
@@ -1538,9 +2251,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
               const txt = blocks
                 .filter((b) => selectedIds.has(b.id))
                 .map((b) => {
-                  const d = document.createElement("div");
-                  d.innerHTML = b.text;
-                  return d.innerText;
+                  return b.type === "code" ? b.text : htmlToText(b.text);
                 })
                 .join("\n");
               navigator.clipboard.writeText(txt);
@@ -1570,7 +2281,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
           </button>
           {turnMenu === "multi" && (
             <div className="slash-menu turn-dropdown">
-              {BLOCK_TYPES.filter((t) => t.id !== "now").map((t, mi, arr) => {
+              {BLOCK_TYPES.filter((t) => t.id !== "now" && t.id !== "ai" && t.id !== "mermaid" && !NON_TEXT_TYPES.includes(t.id)).map((t, mi, arr) => {
                 const prevGroup = mi > 0 ? arr[mi - 1].group : null;
                 return (
                   <div key={t.id}>
@@ -1590,6 +2301,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                               ? {
                                   ...x,
                                   type: targetType,
+                                  text: convertText(x.text, x.type, targetType),
                                   checked: targetType === "todo" ? false : targetType === "toggle" ? true : undefined,
                                   meta:
                                     targetType === "habit"
@@ -1598,9 +2310,7 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                                         ? "50"
                                         : targetType === "code"
                                           ? JSON.stringify({ lang: "javascript", theme: "dark" })
-                                          : targetType === "table"
-                                            ? JSON.stringify([["Column 1", "Column 2", "Column 3"], ["", "", ""], ["", "", ""]])
-                                            : undefined,
+                                          : undefined,
                                 }
                               : x,
                           ),
@@ -1636,6 +2346,18 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                     A
                   </button>
                 ))}
+                <label className="swatch custom-color-swatch" title="Custom text color">
+                  <span>+</span>
+                  <input
+                    type="color"
+                    defaultValue="#ffffff"
+                    onChange={(e) =>
+                      setBlocks((bs) =>
+                        bs.map((x) => (selectedIds.has(x.id) ? { ...x, color: e.target.value } : x)),
+                      )
+                    }
+                  />
+                </label>
               </div>
               <div className="table-pop-label">Background</div>
               <div className="table-swatches">
@@ -1652,6 +2374,18 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                     }
                   />
                 ))}
+                <label className="swatch custom-color-swatch" title="Custom background color">
+                  <span>+</span>
+                  <input
+                    type="color"
+                    defaultValue="#2383e2"
+                    onChange={(e) =>
+                      setBlocks((bs) =>
+                        bs.map((x) => (selectedIds.has(x.id) ? { ...x, bg: e.target.value } : x)),
+                      )
+                    }
+                  />
+                </label>
               </div>
             </div>
           )}
@@ -1691,6 +2425,14 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                       A
                     </button>
                   ))}
+                  <label className="swatch custom-color-swatch" title="Custom text color">
+                    <span>+</span>
+                    <input
+                      type="color"
+                      value={mb.color || "#ffffff"}
+                      onChange={(e) => update(mb.id, { color: e.target.value })}
+                    />
+                  </label>
                 </div>
                 <div className="table-pop-label">Background</div>
                 <div className="table-swatches">
@@ -1703,13 +2445,21 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
                       onClick={() => update(mb.id, { bg: c.value || undefined })}
                     />
                   ))}
+                  <label className="swatch custom-color-swatch" title="Custom background color">
+                    <span>+</span>
+                    <input
+                      type="color"
+                      value={mb.bg?.startsWith("#") ? mb.bg : "#2383e2"}
+                      onChange={(e) => update(mb.id, { bg: e.target.value })}
+                    />
+                  </label>
                 </div>
               </div>
             )}
             <button className="block-menu-item" onClick={() => duplicateBlock(mb.id)}>
               <span className="bm-icon">⧉</span>
               <span>Duplicate</span>
-              <span className="bm-kbd">⌘D</span>
+              <span className="bm-kbd">{MOD}D</span>
             </button>
             {mb.type === "table" && (
               <button className="block-menu-item" onClick={() => fitTableToWidth(mb.id)}>
@@ -1923,92 +2673,97 @@ function NotionIconPicker({ icon, onSelect }: { icon: string; onSelect: (val: st
 }
 
 // ---------- Image Block (Upload / Web URL / Paste + Resize) ----------
-function readImageAsDataUrl(file: File, cb: (src: string) => void) {
-  const reader = new FileReader();
-  reader.onload = () => {
-    const raw = String(reader.result);
-    if (file.type === "image/gif" || file.type === "image/svg+xml") return cb(raw);
-    const img = new Image();
-    img.onload = () => {
-      const maxW = 1200;
-      const scale = img.width > maxW ? maxW / img.width : 1;
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        cb(canvas.toDataURL("image/webp", 0.86));
-      } else {
-        cb(raw);
-      }
+function imageMeta(json?: string): { src: string; width?: number; caption: string } {
+  try {
+    const p = JSON.parse(json || "{}");
+    return {
+      src: typeof p.src === "string" ? p.src : "",
+      width: typeof p.width === "number" ? p.width : undefined,
+      caption: typeof p.caption === "string" ? p.caption : "",
     };
-    img.onerror = () => cb(raw);
-    img.src = raw;
-  };
-  reader.readAsDataURL(file);
+  } catch {
+    return { src: "", caption: "" };
+  }
 }
 
-function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string) => void }) {
-  const meta = useMemo(() => {
-    try {
-      const p = JSON.parse(block.meta || "{}");
-      return {
-        src: typeof p.src === "string" ? p.src : "",
-        width: typeof p.width === "number" ? p.width : undefined,
-        caption: typeof p.caption === "string" ? p.caption : "",
-      };
-    } catch {
-      return { src: "", width: undefined, caption: "" };
-    }
-  }, [block.meta]);
+// Handle name -> which way it pulls: [horizontal, vertical]
+const RESIZE_HANDLES: Record<string, [number, number]> = {
+  n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0], nw: [-1, -1], ne: [1, -1], sw: [-1, 1], se: [1, 1],
+};
 
+function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string) => void }) {
+  const meta = useMemo(() => imageMeta(block.meta), [block.meta]);
   const [tab, setTab] = useState<"upload" | "url">("upload");
   const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  const [replacing, setReplacing] = useState(false);
   const [liveW, setLiveW] = useState<number | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const latest = useRef({ meta, onChange });
+  latest.current = { meta, onChange };
 
-  const save = (patch: Partial<typeof meta>) => onChange(JSON.stringify({ ...meta, ...patch }));
+  const save = (patch: Partial<typeof meta>) =>
+    latest.current.onChange(JSON.stringify({ ...latest.current.meta, ...patch }));
 
-  const startResize = (e: React.PointerEvent, dir: -1 | 1) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    const startW = imgRef.current?.getBoundingClientRect().width || meta.width || 480;
-    let latest = startW;
-    const onMove = (ev: PointerEvent) => {
-      const maxW = imgRef.current?.closest(".editor")?.clientWidth ? imgRef.current.closest(".editor")!.clientWidth - 128 : 680;
-      latest = Math.max(120, Math.min(maxW, Math.round(startW + (ev.clientX - startX) * dir)));
-      setLiveW(latest);
-    };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      setLiveW(null);
-      save({ width: latest });
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
+  // A new image arrived: by upload, link, paste or drop. (Watching src would miss the same image again.)
+  useEffect(() => {
+    setReplacing(false);
+    setError("");
+  }, [block]);
 
-  const handlePaste = (e: React.ClipboardEvent) => {
-    const imgItem = Array.from(e.clipboardData.items || []).find((it) => it.type.startsWith("image/"));
-    if (imgItem) {
-      const f = imgItem.getAsFile();
-      if (f) {
-        e.preventDefault();
-        readImageAsDataUrl(f, (src) => save({ src }));
-      }
+  const upload = async (file: File) => {
+    setError("");
+    try {
+      save({ src: await imageFileToSrc(file) });
+      setReplacing(false);
+    } catch {
+      setError(`Couldn't open "${file.name}" as an image.`);
     }
   };
+  const embed = () => {
+    if (!url.trim()) return;
+    save({ src: url.trim() });
+    setReplacing(false);
+  };
 
-  if (!meta.src) {
+  // Every side and corner resizes; the proportions stay the same, so images never look stretched.
+  const startResize = (e: React.PointerEvent<HTMLElement>, [sx, sy]: [number, number]) => {
+    if (e.button !== 0 || !imgRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { width: w, height: h } = imgRef.current.getBoundingClientRect();
+    if (!w || !h) return;
+    const maxW = imgRef.current.closest(".image-block")!.clientWidth;
+    const minW = Math.min(60, w);
+    const { clientX, clientY } = e;
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    let width: number | null = null;
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - clientX) * sx;
+      const dy = (ev.clientY - clientY) * sy;
+      const grow = sx && sy ? (w * (dx * w + dy * h)) / (w * w + h * h) : sx ? dx : (dy * w) / h;
+      width = Math.round(Math.max(minW, Math.min(maxW, w + grow)));
+      setLiveW(width);
+    };
+    const onEnd = () => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("lostpointercapture", onEnd);
+      setLiveW(null);
+      if (width !== null) save({ width });
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("lostpointercapture", onEnd);
+  };
+
+  if (!meta.src || replacing) {
     return (
-      <div className="image-placeholder" tabIndex={0} onPaste={handlePaste}>
+      <div className="image-placeholder" tabIndex={0}>
         <div className="image-ph-tabs">
           <button className={tab === "upload" ? "active" : ""} onClick={() => setTab("upload")}>Upload</button>
           <button className={tab === "url" ? "active" : ""} onClick={() => setTab("url")}>Embed link</button>
+          {replacing && <button className="image-ph-cancel" onClick={() => setReplacing(false)}>Cancel</button>}
         </div>
         {tab === "upload" ? (
           <div className="image-ph-body">
@@ -2019,11 +2774,12 @@ function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string
               style={{ display: "none" }}
               onChange={(e) => {
                 const f = e.target.files?.[0];
-                if (f) readImageAsDataUrl(f, (src) => save({ src }));
+                e.target.value = ""; // so the same file can be chosen again
+                if (f) upload(f);
               }}
             />
             <button className="primary" onClick={() => fileRef.current?.click()}>Choose an image</button>
-            <span className="muted">or paste an image directly (⌘V)</span>
+            <span className="muted">or paste ({MOD}V) or drop an image here</span>
           </div>
         ) : (
           <div className="image-ph-url">
@@ -2032,13 +2788,12 @@ function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string
               placeholder="Paste the image link (https://...)"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && url.trim()) save({ src: url.trim() });
-              }}
+              onKeyDown={(e) => { if (e.key === "Enter") embed(); }}
             />
-            <button className="primary" onClick={() => { if (url.trim()) save({ src: url.trim() }); }}>Embed</button>
+            <button className="primary" onClick={embed}>Embed</button>
           </div>
         )}
+        {error && <div className="image-ph-error">{error}</div>}
       </div>
     );
   }
@@ -2046,11 +2801,12 @@ function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string
   const displayW = liveW ?? meta.width;
   return (
     <div className="image-block">
-      <div className="image-frame" style={displayW ? { width: `${displayW}px` } : undefined}>
+      <div className={`image-frame ${liveW ? "resizing" : ""}`} style={displayW ? { width: `${displayW}px` } : undefined}>
         <img ref={imgRef} src={meta.src} alt={meta.caption || "Image"} draggable={false} />
-        <span className="img-resizer left" title="Drag to resize" onPointerDown={(e) => startResize(e, -1)} />
-        <span className="img-resizer right" title="Drag to resize" onPointerDown={(e) => startResize(e, 1)} />
-        <button className="img-replace" title="Replace image" onClick={() => save({ src: "" })}>Replace</button>
+        {Object.entries(RESIZE_HANDLES).map(([name, dir]) => (
+          <span key={name} className={`img-resizer ${name}`} title="Drag to resize" onPointerDown={(e) => startResize(e, dir)} />
+        ))}
+        <button className="img-replace" title="Replace image" onClick={() => setReplacing(true)}>Replace</button>
       </div>
       <input
         className="image-caption"
@@ -2064,7 +2820,7 @@ function ImageBlock({ block, onChange }: { block: Block; onChange: (meta: string
 
 // ---------- Safe Math Evaluator ----------
 function evalMath(expr: string): number | null {
-  const cleaned = expr.replace(/,/g, "").replace(/%/g, "/100").trim();
+  const cleaned = expr.replace(/,/g, "").replace(/(\d+(?:\.\d+)?|\.\d+)\s*%/g, "($1/100)").replace(/%/g, "*0.01 ").trim();
   if (!cleaned || !/^[0-9+\-*/().\s]+$/.test(cleaned)) return null;
   try {
     const val = Function(`"use strict"; return (${cleaned})`)();
@@ -2168,7 +2924,469 @@ function TableBlock({ block, onChange }: { block: Block; onChange: (meta: string
     y: number;
   } | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+  const cellMenuRef = useRef<HTMLDivElement | null>(null);
+  const lastCellKeyNavRef = useRef(0);
   const colRefs = useRef<(HTMLTableCellElement | null)[]>([]);
+  const cellRefs = useRef<(HTMLDivElement | null)[][]>([]);
+  const [cellMenu, setCellMenu] = useState<{
+    ri: number;
+    ci: number;
+    query: string;
+    index: number;
+    x: number;
+    y: number;
+    flipUp?: boolean;
+  } | null>(null);
+
+  const CELL_COMMANDS = BLOCK_TYPES.filter(
+    (t) => t.group === "Basic" ? !["table", "image", "toggle"].includes(t.id) : t.id === "now"
+  );
+  const cellMenuItems = cellMenu
+    ? CELL_COMMANDS.filter(
+        (t) =>
+          t.label.toLowerCase().includes(cellMenu.query) ||
+          t.id.includes(cellMenu.query) ||
+          t.group.toLowerCase().includes(cellMenu.query)
+      )
+    : [];
+
+  useEffect(() => {
+    if (!cellMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (cellMenuRef.current && !cellMenuRef.current.contains(e.target as Node)) {
+        setCellMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [cellMenu]);
+
+  useLayoutEffect(() => {
+    if (!cellMenu) return;
+    const updateCellMenuPos = (e?: Event) => {
+      if (e && e.target === cellMenuRef.current) return;
+      const el = cellRefs.current[cellMenu.ri]?.[cellMenu.ci];
+      if (!el) return;
+      const sel = window.getSelection();
+      let rect = el.getBoundingClientRect();
+      if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
+        const r = sel.getRangeAt(0).cloneRange();
+        r.collapse(true);
+        rect = r.getClientRects()[0] ?? rect;
+      }
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const flipUp = spaceBelow < 320 && spaceAbove > spaceBelow;
+      const nextX = Math.min(rect.left, window.innerWidth - 290);
+      const nextY = flipUp ? Math.max(12, rect.top - 6) : rect.bottom + 6;
+      setCellMenu((prev) =>
+        prev && prev.x === nextX && prev.y === nextY && prev.flipUp === flipUp
+          ? prev
+          : prev
+            ? { ...prev, x: nextX, y: nextY, flipUp }
+            : prev
+      );
+    };
+    window.addEventListener("scroll", updateCellMenuPos, { capture: true, passive: true });
+    window.addEventListener("resize", updateCellMenuPos, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", updateCellMenuPos, { capture: true });
+      window.removeEventListener("resize", updateCellMenuPos);
+    };
+  }, [cellMenu?.ri, cellMenu?.ci]);
+
+  const applyCellCommand = (cmdId: MenuId) => {
+    if (!cellMenu) return;
+    const { ri, ci, query } = cellMenu;
+    const el = cellRefs.current[ri]?.[ci];
+    setCellMenu(null);
+    if (!el) return;
+    el.focus();
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    let range = sel.getRangeAt(0).cloneRange();
+    if (!el.contains(range.startContainer)) {
+      range.selectNodeContents(el);
+      range.collapse(false);
+    }
+    const delLen = query.length + 1;
+    if (range.startContainer.nodeType === Node.TEXT_NODE && range.startOffset >= delLen) {
+      range.setStart(range.startContainer, range.startOffset - delLen);
+      range.deleteContents();
+    }
+
+    const placeAfter = (node: Node) => {
+      const r = document.createRange();
+      r.setStartAfter(node);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+    const placeInsideEnd = (node: HTMLElement) => {
+      const r = document.createRange();
+      r.selectNodeContents(node);
+      r.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+
+    const createTodoBox = () => {
+      const span = document.createElement("span");
+      span.className = "cell-todo";
+      span.contentEditable = "false";
+      span.dataset.checked = "0";
+      span.textContent = "☐";
+      return span;
+    };
+
+    if (cmdId === "p") {
+      // Just remove /query
+    } else if (cmdId === "todo") {
+      const box = createTodoBox();
+      const space = document.createTextNode(" ");
+      range.insertNode(space);
+      range.insertNode(box);
+      placeAfter(space);
+    } else if (cmdId === "bullet" || cmdId === "number" || cmdId === "now") {
+      const prefix =
+        cmdId === "bullet"
+          ? "• "
+          : cmdId === "number"
+            ? "1. "
+            : new Date().toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      const tn = document.createTextNode(prefix);
+      range.insertNode(tn);
+      placeAfter(tn);
+    } else if (cmdId === "code") {
+      const code = document.createElement("code");
+      code.className = "inline-code";
+      code.textContent = "code";
+      range.insertNode(code);
+      const r = document.createRange();
+      r.selectNodeContents(code);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    } else if (cmdId === "divider") {
+      const hr = document.createElement("hr");
+      hr.className = "cell-divider";
+      range.insertNode(hr);
+      placeAfter(hr);
+    } else if (cmdId === "h1" || cmdId === "h2" || cmdId === "h3" || cmdId === "quote" || cmdId === "callout" || cmdId === "warning") {
+      const box = document.createElement("div");
+      box.className = `cell-${cmdId}`;
+      box.textContent =
+        cmdId === "h1"
+          ? "Heading 1"
+          : cmdId === "h2"
+            ? "Heading 2"
+            : cmdId === "h3"
+              ? "Heading 3"
+              : cmdId === "quote"
+                ? "Quote"
+                : cmdId === "callout"
+                  ? "💡 Callout"
+                  : "⚠️ Warning";
+      range.insertNode(box);
+      placeInsideEnd(box);
+    }
+
+    setCell(ri, ci, readHtml(el));
+  };
+
+  const textBeforeCaret = (el: HTMLElement, r: Range): string => {
+    const before = document.createRange();
+    before.selectNodeContents(el);
+    before.setEnd(r.startContainer, r.startOffset);
+    return fragToText(before.cloneContents());
+  };
+
+  const textAfterCaret = (el: HTMLElement, r: Range): string => {
+    const after = document.createRange();
+    after.selectNodeContents(el);
+    after.setStart(r.endContainer, r.endOffset);
+    return fragToText(after.cloneContents()).replace(/\n$/, "");
+  };
+
+  const onCellInput = (ri: number, ci: number, val: string, el: HTMLDivElement) => {
+    setCell(ri, ci, val);
+    if (ri === 0) return;
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
+      const r = sel.getRangeAt(0).cloneRange();
+      r.collapse(true);
+      const beforeText = textBeforeCaret(el, r);
+      const lastLine = beforeText.split("\n").pop() ?? "";
+      const m = lastLine.match(/(?:^|\s)\/([a-z0-9]*)$/i);
+      if (m) {
+        const rect = r.getClientRects()[0] ?? el.getBoundingClientRect();
+        const spaceBelow = window.innerHeight - rect.bottom - 12;
+        const spaceAbove = rect.top - 12;
+        const flipUp = spaceBelow < 320 && spaceAbove > spaceBelow;
+        setCellMenu({
+          ri,
+          ci,
+          query: m[1].toLowerCase(),
+          index: 0,
+          x: Math.min(rect.left, window.innerWidth - 290),
+          y: flipUp ? Math.max(12, rect.top - 6) : rect.bottom + 6,
+          flipUp,
+        });
+        return;
+      }
+    }
+    if (cellMenu && cellMenu.ri === ri && cellMenu.ci === ci) {
+      setCellMenu(null);
+    }
+  };
+
+  const isCaretAtStart = (el: HTMLElement): boolean => {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    const r = sel.getRangeAt(0);
+    if (!el.contains(r.startContainer)) return false;
+    const before = document.createRange();
+    before.selectNodeContents(el);
+    before.setEnd(r.startContainer, r.startOffset);
+    return (
+      before.toString().replace(/\u200B/g, "").length === 0 &&
+      before.cloneContents().querySelectorAll("br, hr, img").length === 0
+    );
+  };
+
+  const isCaretAtEnd = (el: HTMLElement): boolean => {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    const r = sel.getRangeAt(0);
+    if (!el.contains(r.endContainer)) return false;
+    const after = document.createRange();
+    after.selectNodeContents(el);
+    after.setStart(r.endContainer, r.endOffset);
+    if (after.toString().replace(/\u200B/g, "").length > 0) return false;
+    const frag = after.cloneContents();
+    if (frag.querySelectorAll("br").length > 1) return false;
+    if (frag.querySelectorAll("hr, img").length > 0) return false;
+    return true;
+  };
+
+  const onCellKeyDown = (
+    e: React.KeyboardEvent<HTMLDivElement>,
+    ri: number,
+    ci: number
+  ) => {
+    if (cellMenu && cellMenu.ri === ri && cellMenu.ci === ci) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        lastCellKeyNavRef.current = Date.now();
+        if (cellMenuItems.length > 0) {
+          setCellMenu({ ...cellMenu, index: (cellMenu.index + 1) % cellMenuItems.length });
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        lastCellKeyNavRef.current = Date.now();
+        if (cellMenuItems.length > 0) {
+          setCellMenu({
+            ...cellMenu,
+            index: (cellMenu.index - 1 + cellMenuItems.length) % cellMenuItems.length,
+          });
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const picked = cellMenuItems[cellMenu.index];
+        if (picked) applyCellCommand(picked.id);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCellMenu(null);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey && ri > 0) {
+      const sel = window.getSelection();
+      const anchorEl =
+        sel && sel.rangeCount > 0
+          ? sel.anchorNode instanceof HTMLElement
+            ? sel.anchorNode
+            : sel.anchorNode?.parentElement
+          : null;
+      const styledBox = anchorEl?.closest(
+        ".cell-h1, .cell-h2, .cell-h3, .cell-quote, .cell-callout, .cell-warning"
+      ) as HTMLElement | null;
+      if (styledBox && e.currentTarget.contains(styledBox)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextDiv = document.createElement("div");
+        nextDiv.innerHTML = "<br>";
+        styledBox.after(nextDiv);
+        const r = document.createRange();
+        r.setStart(nextDiv, 0);
+        r.collapse(true);
+        sel!.removeAllRanges();
+        sel!.addRange(r);
+        setCell(ri, ci, readHtml(e.currentTarget));
+        return;
+      }
+
+      if (sel && sel.rangeCount > 0 && e.currentTarget.contains(sel.anchorNode)) {
+        const r = sel.getRangeAt(0).cloneRange();
+        r.collapse(true);
+        const beforeText = textBeforeCaret(e.currentTarget, r);
+        const currentLine = beforeText.split("\n").pop() ?? "";
+        const bulletMatch = currentLine.match(/^([•-])\s(.*)$/);
+        const numMatch = currentLine.match(/^(\d+)\.\s(.*)$/);
+        const todoMatch = currentLine.match(/^([☐☑])\s(.*)$/);
+        const match = bulletMatch || numMatch || todoMatch;
+        if (match) {
+          e.preventDefault();
+          e.stopPropagation();
+          const rest = match[2];
+          const prefixLen = currentLine.length - rest.length;
+          if (rest.trim() === "") {
+            const lineEl =
+              r.startContainer instanceof HTMLElement
+                ? r.startContainer
+                : r.startContainer.parentElement;
+            const todoEl = lineEl?.querySelector(".cell-todo:last-of-type");
+            if (todoMatch && todoEl && e.currentTarget.contains(todoEl)) {
+              const afterTodo = todoEl.nextSibling;
+              if (afterTodo?.nodeType === Node.TEXT_NODE && afterTodo.textContent === " ") {
+                afterTodo.remove();
+              }
+              todoEl.remove();
+            } else if (
+              r.startContainer.nodeType === Node.TEXT_NODE &&
+              r.startOffset >= prefixLen
+            ) {
+              const delRange = document.createRange();
+              delRange.setStart(r.startContainer, r.startOffset - prefixLen);
+              delRange.setEnd(r.startContainer, r.startOffset);
+              delRange.deleteContents();
+            }
+          } else if (todoMatch) {
+            document.execCommand("insertParagraph");
+            const curSel = window.getSelection();
+            if (curSel && curSel.rangeCount > 0) {
+              const nr = curSel.getRangeAt(0);
+              const box = document.createElement("span");
+              box.className = "cell-todo";
+              box.contentEditable = "false";
+              box.dataset.checked = "0";
+              box.textContent = "☐";
+              const space = document.createTextNode(" ");
+              nr.insertNode(space);
+              nr.insertNode(box);
+              const after = document.createRange();
+              after.setStartAfter(space);
+              after.collapse(true);
+              curSel.removeAllRanges();
+              curSel.addRange(after);
+            }
+          } else {
+            const nextPrefix = bulletMatch
+              ? `${bulletMatch[1]} `
+              : `${Number(numMatch![1]) + 1}. `;
+            document.execCommand("insertParagraph");
+            document.execCommand("insertText", false, nextPrefix);
+          }
+          setCell(ri, ci, readHtml(e.currentTarget));
+          return;
+        }
+      }
+    }
+
+    if (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    const el = e.currentTarget;
+    const text = readText(el);
+    const offset = caretOffset(el);
+    const colCount = data.rows[0]?.length ?? 0;
+
+    if (e.key === "ArrowLeft") {
+      if (isCaretAtStart(el) && ci > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = cellRefs.current[ri]?.[ci - 1];
+        if (target) setCaret(target, readText(target).length);
+      }
+      return;
+    }
+
+    if (e.key === "ArrowRight") {
+      if (isCaretAtEnd(el) && ci < colCount - 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = cellRefs.current[ri]?.[ci + 1];
+        if (target) setCaret(target, 0);
+      }
+      return;
+    }
+
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      const sel = window.getSelection();
+      let atBoundary = text.length === 0;
+      if (!atBoundary && sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0).cloneRange();
+        range.collapse(true);
+        const hasLineOnSide =
+          e.key === "ArrowUp"
+            ? textBeforeCaret(el, range).includes("\n")
+            : textAfterCaret(el, range).includes("\n");
+        if (!hasLineOnSide) {
+          const rects = range.getClientRects();
+          const rect = rects[0] ?? range.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 20;
+          if (rect.height === 0 && rect.top === 0) {
+            atBoundary =
+              e.key === "ArrowUp" ? isCaretAtStart(el) : isCaretAtEnd(el);
+          } else if (e.key === "ArrowUp") {
+            atBoundary = rect.top <= elRect.top + lineHeight * 0.75;
+          } else {
+            atBoundary = rect.bottom >= elRect.bottom - lineHeight * 0.75;
+          }
+        }
+      }
+      if (!atBoundary) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      const targetRow = e.key === "ArrowUp" ? ri - 1 : ri + 1;
+      const target = cellRefs.current[targetRow]?.[ci];
+      if (!target) return;
+
+      let caretX = el.getBoundingClientRect().left + 6;
+      if (sel && sel.rangeCount > 0) {
+        const cr = sel.getRangeAt(0).cloneRange();
+        cr.collapse(true);
+        const r0 = cr.getClientRects()[0] ?? cr.getBoundingClientRect();
+        if (r0.height > 0 || r0.left > 0) caretX = r0.left;
+      }
+
+      target.focus({ preventScroll: true });
+      const tRect = target.getBoundingClientRect();
+      const hitX = Math.max(tRect.left + 2, Math.min(caretX, tRect.right - 2));
+      const hitY = e.key === "ArrowUp" ? tRect.bottom - 8 : tRect.top + 8;
+
+      let placed = false;
+      const hit = caretFromPoint(hitX, hitY);
+      if (hit && target.contains(hit.startContainer) && sel) {
+        sel.removeAllRanges();
+        sel.addRange(hit);
+        placed = true;
+      }
+      if (!placed) {
+        setCaret(target, e.key === "ArrowUp" ? readText(target).length : 0, true);
+      }
+    }
+  };
 
   const widths = liveWidths ?? data.widths;
   const save = (next: TableData) => onChange(JSON.stringify(next));
@@ -2363,33 +3581,35 @@ function TableBlock({ block, onChange }: { block: Block; onChange: (meta: string
                       style={{ backgroundColor: bg, color }}
                     >
                       <div className="table-cell">
-                        {ri === 0 && (
-                          <span
-                            className="col-grip"
-                            title="Drag to reorder column"
-                            onPointerDown={(e) => startColDrag(e, ci)}
-                          >
-                            ⋮⋮
-                          </span>
-                        )}
                         <Editable
-                          plain
+                          elRef={(el) => {
+                            if (!cellRefs.current[ri]) cellRefs.current[ri] = [];
+                            cellRefs.current[ri][ci] = el;
+                          }}
                           className="table-input"
+                          data-row={ri}
+                          data-col={ci}
                           text={cell}
-                          placeholder={ri === 0 ? "Header" : ""}
-                          onText={(val) => setCell(ri, ci, val)}
+                          placeholder={ri === 0 ? "Header" : "Type '/' for commands"}
+                          onText={(val, el) => onCellInput(ri, ci, val, el)}
+                          onKeyDown={(e) => onCellKeyDown(e, ri, ci)}
+                          onClick={(e) => {
+                            const todo = (e.target as HTMLElement).closest(".cell-todo") as HTMLElement | null;
+                            if (todo) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const next = todo.dataset.checked !== "1";
+                              todo.dataset.checked = next ? "1" : "0";
+                              todo.textContent = next ? "☑" : "☐";
+                              todo.classList.toggle("checked", next);
+                              setCell(ri, ci, readHtml(e.currentTarget));
+                            }
+                          }}
                         />
-                        <button
-                          className="table-menu-btn cell-menu-btn"
-                          title="Field color"
-                          onClick={(e) => openMenu(e, "cell", ri, ci)}
-                        >
-                          ◐
-                        </button>
                         {ri === 0 && (
                           <button
                             className="table-menu-btn col-menu-btn"
-                            title="Column options & colors"
+                            title="Column options"
                             onClick={(e) => openMenu(e, "col", ci)}
                           >
                             ⋯
@@ -2454,59 +3674,126 @@ function TableBlock({ block, onChange }: { block: Block; onChange: (meta: string
               </button>
             </div>
           )}
-          <div className="table-pop-label">
-            {menuPop.kind === "cell" ? "Field text color" : "Text color"}
-          </div>
-          <div className="table-swatches">
-            {TABLE_TEXT_COLORS.map((c) => (
-              <button
-                key={c.id}
-                title={c.label}
-                className={`swatch ${activeStyle?.color === c.value || (!activeStyle?.color && !c.value) ? "active" : ""}`}
-                style={{ color: c.value || "var(--text)" }}
-                onClick={() =>
-                  menuPop.kind === "col"
-                    ? setColStyle(menuPop.index, { color: c.value })
-                    : menuPop.kind === "row"
-                      ? setRowStyle(menuPop.index, { color: c.value })
-                      : setCellStyle(menuPop.index, menuPop.col ?? 0, { color: c.value })
-                }
-              >
-                A
-              </button>
-            ))}
-          </div>
-          <div className="table-pop-label">
-            {menuPop.kind === "cell" ? "Field background" : "Background"}
-          </div>
-          <div className="table-swatches">
-            {TABLE_BG_COLORS.map((c) => (
-              <button
-                key={c.id}
-                title={c.label}
-                className={`swatch bg-swatch ${activeStyle?.bg === c.value || (!activeStyle?.bg && !c.value) ? "active" : ""}`}
-                style={{ backgroundColor: c.value || "transparent" }}
-                onClick={() =>
-                  menuPop.kind === "col"
-                    ? setColStyle(menuPop.index, { bg: c.value })
-                    : menuPop.kind === "row"
-                      ? setRowStyle(menuPop.index, { bg: c.value })
-                      : setCellStyle(menuPop.index, menuPop.col ?? 0, { bg: c.value })
-                }
-              />
-            ))}
-          </div>
-          {((menuPop.kind === "col" && data.rows[0].length > 1) ||
-            (menuPop.kind === "row" && data.rows.length > 1)) && (
+          {menuPop.kind !== "col" && (
+            <>
+              <div className="table-pop-label">
+                {menuPop.kind === "cell" ? "Field text color" : "Text color"}
+              </div>
+              <div className="table-swatches">
+                {TABLE_TEXT_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    title={c.label}
+                    className={`swatch ${activeStyle?.color === c.value || (!activeStyle?.color && !c.value) ? "active" : ""}`}
+                    style={{ color: c.value || "var(--text)" }}
+                    onClick={() =>
+                      menuPop.kind === "row"
+                        ? setRowStyle(menuPop.index, { color: c.value })
+                        : setCellStyle(menuPop.index, menuPop.col ?? 0, { color: c.value })
+                    }
+                  >
+                    A
+                  </button>
+                ))}
+                <label className="swatch custom-color-swatch" title="Custom text color">
+                  <span>+</span>
+                  <input
+                    type="color"
+                    value={activeStyle?.color || "#ffffff"}
+                    onChange={(e) =>
+                      menuPop.kind === "row"
+                        ? setRowStyle(menuPop.index, { color: e.target.value })
+                        : setCellStyle(menuPop.index, menuPop.col ?? 0, { color: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              <div className="table-pop-label">
+                {menuPop.kind === "cell" ? "Field background" : "Background"}
+              </div>
+              <div className="table-swatches">
+                {TABLE_BG_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    title={c.label}
+                    className={`swatch bg-swatch ${activeStyle?.bg === c.value || (!activeStyle?.bg && !c.value) ? "active" : ""}`}
+                    style={{ backgroundColor: c.value || "transparent" }}
+                    onClick={() =>
+                      menuPop.kind === "row"
+                        ? setRowStyle(menuPop.index, { bg: c.value })
+                        : setCellStyle(menuPop.index, menuPop.col ?? 0, { bg: c.value })
+                    }
+                  />
+                ))}
+                <label className="swatch custom-color-swatch" title="Custom background color">
+                  <span>+</span>
+                  <input
+                    type="color"
+                    value={activeStyle?.bg?.startsWith("#") ? activeStyle.bg : "#2383e2"}
+                    onChange={(e) =>
+                      menuPop.kind === "row"
+                        ? setRowStyle(menuPop.index, { bg: e.target.value })
+                        : setCellStyle(menuPop.index, menuPop.col ?? 0, { bg: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+            </>
+          )}
+          {menuPop.kind === "row" && data.rows.length > 1 && (
             <button
               className="ghost danger table-pop-del"
-              onClick={() =>
-                menuPop.kind === "col" ? removeCol(menuPop.index) : removeRow(menuPop.index)
-              }
+              onClick={() => removeRow(menuPop.index)}
             >
-              Delete {menuPop.kind === "col" ? "column" : "row"}
+              Delete row
             </button>
           )}
+        </div>
+      )}
+      {cellMenu && cellMenuItems.length > 0 && (
+        <div
+          ref={cellMenuRef}
+          className="slash-menu table-cell-slash"
+          style={{
+            position: "fixed",
+            left: cellMenu.x,
+            ...(cellMenu.flipUp
+              ? {
+                  top: "auto",
+                  bottom: window.innerHeight - cellMenu.y,
+                  maxHeight: Math.min(320, Math.max(160, cellMenu.y - 12)),
+                }
+              : {
+                  top: cellMenu.y,
+                  maxHeight: Math.min(320, Math.max(160, window.innerHeight - cellMenu.y - 12)),
+                }),
+          }}
+        >
+          <div className="menu-title">Cell commands</div>
+          {cellMenuItems.map((t, mi) => (
+            <div
+              key={t.id}
+              ref={(el) => {
+                if (el && mi === cellMenu.index) {
+                  el.scrollIntoView({ block: "nearest" });
+                }
+              }}
+              className={`menu-item ${mi === cellMenu.index ? "active" : ""}`}
+              onMouseMove={() => {
+                if (Date.now() - lastCellKeyNavRef.current > 150 && cellMenu.index !== mi) {
+                  setCellMenu({ ...cellMenu, index: mi });
+                }
+              }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applyCellCommand(t.id);
+              }}
+            >
+              <span className="menu-icon">{t.icon}</span>
+              <span>{t.label}</span>
+              <span className="menu-hint">{t.hint}</span>
+            </div>
+          ))}
         </div>
       )}
     </div>
@@ -2525,8 +3812,20 @@ const CODE_LANGS = [
   "sql",
   "json",
   "bash",
+  "mermaid",
   "plaintext",
 ] as const;
+
+type CodeView = "code" | "split" | "preview";
+function parseCodeMeta(meta?: string): { lang: string; theme: string; view: CodeView } {
+  let raw: Record<string, unknown> = {};
+  try { raw = JSON.parse(meta || "{}") ?? {}; } catch {}
+  return {
+    lang: typeof raw.lang === "string" && raw.lang ? raw.lang : "javascript",
+    theme: typeof raw.theme === "string" && raw.theme ? raw.theme : "dark",
+    view: raw.view === "code" || raw.view === "preview" ? raw.view : "split",
+  };
+}
 
 const CODE_THEMES = [
   { id: "dark", label: "Dark" },
@@ -2534,6 +3833,11 @@ const CODE_THEMES = [
   { id: "github", label: "GitHub Light" },
   { id: "nord", label: "Nord" },
   { id: "monokai", label: "Monokai" },
+  { id: "tokyo-night", label: "Tokyo Night" },
+  { id: "one-dark", label: "One Dark Pro" },
+  { id: "catppuccin", label: "Catppuccin Mocha" },
+  { id: "solarized-dark", label: "Solarized Dark" },
+  { id: "gruvbox", label: "Gruvbox Dark" },
 ] as const;
 
 const TOKEN_RE =
@@ -2601,24 +3905,17 @@ function CodeBlock(props: {
   onMeta: (meta: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const { lang, theme } = useMemo(() => {
-    try {
-      const p = JSON.parse(props.block.meta || "{}");
-      return {
-        lang: p.lang || "javascript",
-        theme: p.theme || "dark",
-      };
-    } catch {
-      return { lang: "javascript", theme: "dark" };
-    }
-  }, [props.block.meta]);
+  const [expanded, setExpanded] = useState(false);
+  const { lang, theme, view } = useMemo(() => parseCodeMeta(props.block.meta), [props.block.meta]);
+  const diagram = lang === "mermaid";
+  const showCode = !diagram || view !== "preview";
 
-  const setConfig = (patch: { lang?: string; theme?: string }) => {
-    props.onMeta(JSON.stringify({ lang, theme, ...patch }));
+  const setConfig = (patch: { lang?: string; theme?: string; view?: CodeView }) => {
+    props.onMeta(JSON.stringify({ lang, theme, view, ...patch }));
   };
 
   return (
-    <div className={`code-wrap theme-${theme}`}>
+    <div className={`code-wrap theme-${theme} ${showCode ? "" : "preview-only"}`}>
       <div className="code-toolbar">
         <select
           className="code-select"
@@ -2644,18 +3941,40 @@ function CodeBlock(props: {
             </option>
           ))}
         </select>
+        {diagram && (
+          <div className="code-views" role="group" aria-label="View">
+            {(["code", "split", "preview"] as const).map((v) => (
+              <button key={v} className="code-copy" aria-pressed={view === v} onClick={() => setConfig({ view: v })}>
+                {v === "code" ? "Code" : v === "split" ? "Split" : "Preview"}
+              </button>
+            ))}
+          </div>
+        )}
+        {showCode && (
+          <button
+            className="code-copy"
+            onClick={() => setExpanded((e) => !e)}
+            title={expanded ? "Collapse code height" : "Expand full code"}
+          >
+            {expanded ? "Show less" : "Show full"}
+          </button>
+        )}
+        {diagram && (
+          <CopyImageButton className="code-copy" disabled={!props.block.text.trim()} make={() => mermaidToPng(props.block.text)} />
+        )}
         <button
-          className="code-copy"
+          className="code-copy code-copy-btn"
           onClick={() => {
             navigator.clipboard.writeText(props.block.text);
             setCopied(true);
             setTimeout(() => setCopied(false), 1400);
           }}
         >
-          {copied ? "Copied!" : "Copy"}
+          {copied ? "Copied!" : diagram ? "Copy code" : "Copy"}
         </button>
       </div>
-      <div className="code-editor-area">
+      {showCode && (
+      <div className={`code-editor-area ${expanded ? "" : "collapsed"}`}>
         <pre className="code-highlight" aria-hidden="true">
           {tokenizeCode(props.block.text, lang)}
           {"\n"}
@@ -2670,6 +3989,8 @@ function CodeBlock(props: {
           onKeyDown={props.onKeyDown}
         />
       </div>
+      )}
+      {diagram && view !== "code" && <Mermaid code={props.block.text} />}
     </div>
   );
 }
@@ -2680,6 +4001,7 @@ function PomodoroBlock(props: {
   elRef: (el: HTMLDivElement | null) => void;
   onText: (t: string, el: HTMLDivElement) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLDivElement>) => void;
 }) {
   const [seconds, setSeconds] = useState(25 * 60);
   const [running, setRunning] = useState(false);
@@ -2711,9 +4033,10 @@ function PomodoroBlock(props: {
         elRef={props.elRef}
         onText={props.onText}
         onKeyDown={props.onKeyDown}
+        onPaste={props.onPaste}
       />
       <code className="pomo-time">{mm}:{ss}</code>
-      <button className="ghost" onClick={() => setRunning((r) => !r)}>{running ? "Pause" : "Start"}</button>
+      <button className="ghost" onClick={() => { if (!running && seconds === 0) setSeconds(25 * 60); setRunning(!running); }}>{running ? "Pause" : "Start"}</button>
       <button className="ghost" onClick={() => { setRunning(false); setSeconds(25 * 60); }}>25m</button>
       <button className="ghost" onClick={() => { setRunning(false); setSeconds(5 * 60); }}>5m</button>
     </div>
@@ -2727,6 +4050,7 @@ function HabitBlock(props: {
   elRef: (el: HTMLDivElement | null) => void;
   onText: (t: string, el: HTMLDivElement) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
+  onPaste: (e: React.ClipboardEvent<HTMLDivElement>) => void;
   onMeta: (meta: string) => void;
 }) {
   const days: boolean[] = useMemo(() => {
@@ -2752,6 +4076,7 @@ function HabitBlock(props: {
         elRef={props.elRef}
         onText={props.onText}
         onKeyDown={props.onKeyDown}
+        onPaste={props.onPaste}
       />
       <div className="habit-days">
         {DAYS.map((d, idx) => (

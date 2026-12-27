@@ -284,10 +284,42 @@ fn join_shared_page(state: State<AppState>, room_id: String) -> Res<Page> {
     .map_err(err)
 }
 
+fn ai_key_entry(provider: &str) -> Res<keyring::Entry> {
+    let account = match provider {
+        "anthropic" => "claude-api-key".to_string(), // name from when Claude was the only provider
+        _ => format!("ai-key-{provider}"),
+    };
+    keyring::Entry::new("com.notetion.desktop", &account).map_err(err)
+}
+
+/// AI API keys, one per provider, live in the OS keychain, never in notetion.db.
+#[tauri::command]
+fn get_ai_key(provider: String) -> Res<Option<String>> {
+    match ai_key_entry(&provider)?.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+/// Store the key; an empty string removes it.
+#[tauri::command]
+fn set_ai_key(provider: String, key: String) -> Res<()> {
+    let entry = ai_key_entry(&provider)?;
+    if !key.is_empty() {
+        return entry.set_password(&key).map_err(err);
+    }
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(err(e)),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init()) // opens web links in the browser
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             fs::create_dir_all(&dir)?;
@@ -313,7 +345,9 @@ pub fn run() {
             delete_page,
             search_pages,
             set_page_room,
-            join_shared_page
+            join_shared_page,
+            get_ai_key,
+            set_ai_key
         ])
         .run(tauri::generate_context!())
         .expect("error while running Notetion");

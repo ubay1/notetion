@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { addPage, allPages, changeTree, onePage, patchPage } from "./webdb";
 
 export type BlockType =
   | "p" | "h1" | "h2" | "h3" | "bullet" | "number" | "todo" | "toggle"
   | "quote" | "callout" | "warning" | "code" | "divider" | "table" | "image"
-  | "calc" | "pomodoro" | "habit" | "secret" | "progress";
+  | "calc" | "pomodoro" | "habit" | "secret" | "progress" | "kanban" | "excalidraw";
 
 export interface Block {
   id: string;
@@ -37,67 +38,42 @@ export interface StorageInfo {
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
-// ---- Browser fallback (localStorage) so `npm run dev` works without Tauri ----
-const KEY = "notetion.pages";
-const load = (): Page[] => JSON.parse(localStorage.getItem(KEY) || "[]");
-const save = (p: Page[]) => localStorage.setItem(KEY, JSON.stringify(p));
-const descendants = (all: Page[], id: string): string[] => {
-  const out = [id];
-  for (let i = 0; i < out.length; i++)
-    all.filter((p) => p.parentId === out[i]).forEach((c) => out.push(c.id));
-  return out;
+// ---- Web version: same interface as the Rust commands, stored in the browser ----
+const blankPage = (patch: Partial<Page>): Page => {
+  const t = Date.now();
+  return {
+    id: crypto.randomUUID(), parentId: null, title: "", icon: "", content: "[]", ydoc: "", roomId: null,
+    favorite: false, trashed: false, createdAt: t, updatedAt: t, ...patch,
+  };
 };
 
 const local = {
   getStorageInfo: async (): Promise<StorageInfo> => ({
-    deviceId: "browser-local",
-    dbPath: "Browser localStorage (key: notetion.pages)",
+    deviceId: "browser",
+    dbPath: `This browser's storage for ${location.origin} (IndexedDB)`,
   }),
-  listPages: async () => load().map((p) => ({ ...p, content: "", ydoc: "" })),
-  getPage: async (id: string) => load().find((p) => p.id === id) ?? null,
-  createPage: async (parentId: string | null, ydoc = "") => {
-    const t = Date.now();
-    const page: Page = {
-      id: crypto.randomUUID(), parentId, title: "", icon: "", content: "[]", ydoc, roomId: null,
-      favorite: false, trashed: false, createdAt: t, updatedAt: t,
-    };
-    save([...load(), page]);
-    return page;
+  listPages: async () => (await allPages()).map((p) => ({ ...p, content: "", ydoc: "" })),
+  getPage: (id: string) => onePage(id),
+  createPage: (parentId: string | null, ydoc = "") => {
+    // Ask the browser not to evict the notes when disk space runs low.
+    void navigator.storage?.persist?.().catch(() => {});
+    return addPage(blankPage({ parentId, ydoc }));
   },
-  updatePage: async (id: string, title: string, icon: string, content: string, ydoc: string) =>
-    save(load().map((p) => (p.id === id ? { ...p, title, icon, content, ydoc, updatedAt: Date.now() } : p))),
-  setFavorite: async (id: string, favorite: boolean, ydoc?: string) =>
-    save(load().map((p) => (p.id === id ? { ...p, favorite, ...(ydoc ? { ydoc } : {}) } : p))),
-  setTrashed: async (id: string, trashed: boolean) => {
-    const all = load();
-    const ids = new Set(descendants(all, id));
-    save(all.map((p) => (ids.has(p.id) ? { ...p, trashed } : p)));
-  },
-  deletePage: async (id: string) => {
-    const all = load();
-    const ids = new Set(descendants(all, id));
-    save(all.filter((p) => !ids.has(p.id)));
-  },
+  updatePage: (id: string, title: string, icon: string, content: string, ydoc: string) =>
+    patchPage(id, { title, icon, content, ydoc, updatedAt: Date.now() }),
+  setFavorite: (id: string, favorite: boolean, ydoc?: string) => patchPage(id, { favorite, ...(ydoc ? { ydoc } : {}) }),
+  setTrashed: (id: string, trashed: boolean) => changeTree(id, (p) => ({ ...p, trashed, updatedAt: Date.now() })),
+  deletePage: (id: string) => changeTree(id, () => null),
   searchPages: async (query: string) => {
     const q = query.toLowerCase();
-    return load().filter(
-      (p) => !p.trashed && (p.title.toLowerCase().includes(q) || p.content.toLowerCase().includes(q)),
-    );
+    return (await allPages())
+      .filter((p) => !p.trashed && (p.title.toLowerCase().includes(q) || p.content.toLowerCase().includes(q)))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 50);
   },
-  setPageRoom: async (id: string, roomId: string | null) =>
-    save(load().map((p) => (p.id === id ? { ...p, roomId } : p))),
-  joinSharedPage: async (roomId: string): Promise<Page> => {
-    const all = load();
-    const existing = all.find((p) => p.roomId === roomId);
-    if (existing) return existing;
-    const t = Date.now();
-    const page: Page = {
-      id: crypto.randomUUID(), parentId: null, title: "", icon: "", content: "[]", ydoc: "",
-      roomId, favorite: false, trashed: false, createdAt: t, updatedAt: t,
-    };
-    save([...all, page]);
-    return page;
-  },
+  setPageRoom: (id: string, roomId: string | null) => patchPage(id, { roomId }),
+  joinSharedPage: async (roomId: string): Promise<Page> =>
+    (await allPages()).find((p) => p.roomId === roomId) ?? addPage(blankPage({ roomId })),
 };
 
 const native = {

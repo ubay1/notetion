@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, Block, Page, StorageInfo } from "./api";
 import { loadDoc, mergeUpdates, writePageToDoc } from "./crdt";
+import type { AskRequest } from "./ai/AiPanel";
+import { Workspace } from "./ai/tools";
 import Editor from "./Editor";
-import { IconChevron, IconFile, IconPlus, IconSearch, IconSidebar, IconStar, IconTrash, IconUsers, PageIcon } from "./Icons";
+import { IconChevron, IconFile, IconPlus, IconMoon, IconSearch, IconSidebar, IconSpark, IconStar, IconSun, IconTrash, IconUsers, PageIcon } from "./Icons";
 import { broadcastPageYdoc, generateRoomCode, getPeerCount, getPeerIds, leaveAllRooms, syncActiveRooms } from "./p2p";
+
+import { MOD, useTheme } from "./theme";
+
+// Loaded on first use: it brings in the Claude SDK, which most visits don't need.
+const AiPanel = lazy(() => import("./ai/AiPanel"));
+/** Phone-sized: the sidebar becomes a drawer over the page (same width as in styles.css). */
+const isNarrow = () => window.innerWidth <= 768;
 
 type Meta = Page; // content & ydoc are empty in list results
 
@@ -11,13 +20,19 @@ export default function App() {
   const [pages, setPages] = useState<Meta[]>([]);
   const [current, setCurrent] = useState<Page | null>(null);
   const [remoteRev, setRemoteRev] = useState(0);
+  const [remoteUndoable, setRemoteUndoable] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [askRequest, setAskRequest] = useState<AskRequest>({ n: 0 });
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [searchOpen, setSearchOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
   const [collabOpen, setCollabOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrow());
+  const [theme, toggleTheme] = useTheme();
+  const closeDrawer = () => { if (isNarrow()) setSidebarOpen(false); };
+  const aiUsed = useRef(false);
   const [, setPeerTick] = useState(0);
   const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
   const [saved, setSaved] = useState<number | null>(null);
@@ -26,11 +41,27 @@ export default function App() {
   const currentRef = useRef<Page | null>(null);
   currentRef.current = current;
   const liveYdocs = useRef(new Map<string, string>());
-  const saveTimers = useRef(new Map<string, number>());
+  const pendingSaves = useRef(new Map<string, { timer: number; run: () => Promise<void> }>());
+  const flushSave = useCallback(async (id: string) => {
+    const p = pendingSaves.current.get(id);
+    if (!p) return;
+    clearTimeout(p.timer);
+    await p.run();
+  }, []);
+
+  // A closed or backgrounded tab may never run the save timers.
+  useEffect(() => {
+    const flushAll = () => {
+      if (document.visibilityState === "hidden") pendingSaves.current.forEach((_, id) => void flushSave(id));
+    };
+    document.addEventListener("visibilitychange", flushAll);
+    return () => document.removeEventListener("visibilitychange", flushAll);
+  }, []);
 
   const refresh = useCallback(async () => setPages(await api.listPages()), []);
 
   const open = useCallback(async (id: string) => {
+    await flushSave(id); // don't load a version older than the last keystroke
     const p = await api.getPage(id);
     if (p) {
       if (p.ydoc) liveYdocs.current.set(p.id, p.ydoc);
@@ -55,6 +86,7 @@ export default function App() {
     const key = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && (e.key === "k" || e.key === "p")) { e.preventDefault(); setSearchOpen(true); }
       if ((e.metaKey || e.ctrlKey) && e.key === "\\") { e.preventDefault(); setSidebarOpen((o) => !o); }
+      if ((e.metaKey || e.ctrlKey) && e.key === "j") { e.preventDefault(); setAiOpen((o) => !o); }
       if (e.key === "Escape") { setSearchOpen(false); setTrashOpen(false); setStorageOpen(false); setCollabOpen(false); setJoinOpen(false); }
     };
     window.addEventListener("keydown", key);
@@ -68,6 +100,8 @@ export default function App() {
   const p2pQueue = useRef(Promise.resolve());
   const handleRemoteP2P = useCallback((pageId: string, remoteB64: string) => {
     p2pQueue.current = p2pQueue.current.then(async () => {
+      // Write local edits first, or their delayed save would overwrite the merged content below.
+      await flushSave(pageId);
       const inMem = liveYdocs.current.get(pageId);
       const localPage = inMem ? null : await api.getPage(pageId);
       const baseYdoc = inMem ?? localPage?.ydoc ?? "";
@@ -81,6 +115,7 @@ export default function App() {
         const fresh = await api.getPage(pageId);
         if (fresh) {
           setCurrent(fresh);
+          setRemoteUndoable(false);
           setRemoteRev((r) => r + 1);
         }
       }
@@ -161,18 +196,64 @@ export default function App() {
     }
     setPages((ps) => ps.map((p) => (p.id === id ? { ...p, title, icon, updatedAt: Date.now() } : p)));
 
-    const prevTimer = saveTimers.current.get(id);
-    if (prevTimer) clearTimeout(prevTimer);
-    saveTimers.current.set(
-      id,
-      window.setTimeout(async () => {
-        const latestYdoc = liveYdocs.current.get(id) ?? ydoc;
-        await api.updatePage(id, title, icon, content, latestYdoc);
-        broadcastPageYdoc(id, latestYdoc);
-        setSaved(Date.now());
-      }, 150),
-    );
+    const prev = pendingSaves.current.get(id);
+    if (prev) clearTimeout(prev.timer);
+    const run = async () => {
+      pendingSaves.current.delete(id);
+      const latestYdoc = liveYdocs.current.get(id) ?? ydoc;
+      await api.updatePage(id, title, icon, content, latestYdoc);
+      broadcastPageYdoc(id, latestYdoc);
+      setSaved(Date.now());
+    };
+    pendingSaves.current.set(id, { timer: window.setTimeout(run, 150), run });
   }, []);
+
+  // ---- AI assistant: same storage and save path as the editor ----
+  const askAi = useCallback((selection?: { blockIds: string[]; text?: string; preview: string }) => {
+    setAiOpen(true);
+    const page = currentRef.current;
+    const attach = selection && page ? { ...selection, pageId: page.id, title: page.title } : undefined;
+    setAskRequest((r) => ({ n: r.n + 1, attach }));
+  }, []);
+  const loadLatest = async (id: string) => {
+    await flushSave(id);
+    const stored = await api.getPage(id);
+    const page = currentRef.current?.id === id ? currentRef.current : stored;
+    return page && !page.trashed ? page : null;
+  };
+  const toDoc = (p: Page) => ({ id: p.id, title: p.title, icon: p.icon, parentId: p.parentId, blocks: safeParse(p.content) });
+  const workspace: Workspace = {
+    listPages: async () => (await api.listPages()).filter((p) => !p.trashed),
+    getPage: async (id) => {
+      const p = await loadLatest(id);
+      return p && toDoc(p);
+    },
+    editPage: async (id, change) => {
+      const page = await loadLatest(id);
+      if (!page) throw new Error("This page no longer exists");
+      // No await between reading and saving, so typing can't slip in between.
+      const doc = toDoc(currentRef.current?.id === id ? currentRef.current : page);
+      const next = { ...doc, ...change(doc) };
+      const saving = save(id, next.title, next.icon, next.blocks);
+      if (currentRef.current?.id === id) {
+        setCurrent({ ...currentRef.current });
+        setRemoteUndoable(true);
+        setRemoteRev((r) => r + 1);
+      }
+      await saving;
+      await flushSave(id);
+    },
+    createPage: async (parentId, title, icon, blocks) => {
+      const p = await api.createPage(parentId, writePageToDoc(loadDoc(), {
+        parentId, title, icon, favorite: false, trashed: false, createdAt: Date.now(), blocks,
+      }));
+      await save(p.id, title, icon, blocks);
+      await flushSave(p.id);
+      if (parentId) setExpanded((s) => new Set(s).add(parentId));
+      await refresh();
+      return p.id;
+    },
+  };
 
   const shareCurrentPage = async () => {
     if (!current) return;
@@ -196,6 +277,17 @@ export default function App() {
     setJoinOpen(false);
   };
 
+  if (aiOpen) aiUsed.current = true; // stays mounted afterwards, so closing it keeps the chat
+  const themeButton = (
+    <button
+      className="ghost icon-btn theme-btn"
+      title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+      aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+      onClick={toggleTheme}
+    >
+      {theme === "dark" ? <IconSun /> : <IconMoon />}
+    </button>
+  );
   const live = pages.filter((p) => !p.trashed);
   const favorites = live.filter((p) => p.favorite);
   const crumbs = useMemo(() => {
@@ -221,7 +313,7 @@ export default function App() {
             <div
               className={`nav-item ${current?.id === p.id ? "active" : ""}`}
               style={{ paddingLeft: 8 + depth * 14 }}
-              onClick={() => open(p.id)}
+              onClick={() => { open(p.id); closeDrawer(); }}
             >
               <button
                 className="ghost caret"
@@ -248,7 +340,7 @@ export default function App() {
                 <button className="ghost icon-btn" title="Move to trash" onClick={(e) => { e.stopPropagation(); trash(p.id); }}>
                   <IconTrash />
                 </button>
-                <button className="ghost icon-btn" title="Add sub-page" onClick={(e) => { e.stopPropagation(); createPage(p.id); }}>
+                <button className="ghost icon-btn" title="Add sub-page" onClick={(e) => { e.stopPropagation(); createPage(p.id); closeDrawer(); }}>
                   <IconPlus />
                 </button>
               </span>
@@ -260,6 +352,7 @@ export default function App() {
 
   return (
     <div className={`app ${sidebarOpen ? "" : "sidebar-hidden"}`}>
+      {sidebarOpen && <div className="drawer-backdrop" onClick={() => setSidebarOpen(false)} />}
       {sidebarOpen && (
       <aside className="sidebar">
         <div className="workspace">
@@ -274,8 +367,8 @@ export default function App() {
             {online ? "Local" : "Offline"}
           </span>
         </div>
-        <div className="nav-item" onClick={() => setSearchOpen(true)}><IconSearch /> <span className="nav-title">Search</span><kbd>⌘K</kbd></div>
-        <div className="nav-item" onClick={() => createPage(null)}><IconPlus /> <span className="nav-title">New page</span></div>
+        <div className="nav-item" onClick={() => setSearchOpen(true)}><IconSearch /> <span className="nav-title">Search</span><kbd>{MOD}K</kbd></div>
+        <div className="nav-item" onClick={() => { createPage(null); closeDrawer(); }}><IconPlus /> <span className="nav-title">New page</span></div>
         <div className="nav-item" onClick={() => setJoinOpen(true)}><IconUsers /> <span className="nav-title">Join Shared Note</span></div>
         <div className="nav-item" onClick={() => setStorageOpen(true)}>
           <IconFile /> <span className="nav-title">Local Storage</span>
@@ -285,7 +378,7 @@ export default function App() {
           <>
             <div className="section">Favorites</div>
             {favorites.map((p) => (
-              <div key={p.id} className={`nav-item ${current?.id === p.id ? "active" : ""}`} onClick={() => open(p.id)}>
+              <div key={p.id} className={`nav-item ${current?.id === p.id ? "active" : ""}`} onClick={() => { open(p.id); closeDrawer(); }}>
                 <PageIcon icon={p.icon} />
                 <span className="nav-title">{p.title || "Untitled"}</span>
                 <span className={`note-badge ${p.roomId ? "shared" : "local"}`}>
@@ -298,7 +391,7 @@ export default function App() {
 
         <div className="section">
           Pages
-          <button className="ghost icon-btn" onClick={() => createPage(null)} title="New page"><IconPlus /></button>
+          <button className="ghost icon-btn" onClick={() => { createPage(null); closeDrawer(); }} title="New page"><IconPlus /></button>
         </div>
         <div className="tree">{tree(null, 0)}</div>
 
@@ -306,7 +399,7 @@ export default function App() {
           <div className="nav-item" onClick={() => setTrashOpen(true)}><IconTrash /> <span className="nav-title">Trash</span></div>
           <button
             className="ghost icon-btn sidebar-toggle"
-            title="Hide sidebar (⌘\)"
+            title={`Hide sidebar (${MOD}\\)`}
             onClick={() => setSidebarOpen(false)}
           >
             <IconSidebar />
@@ -323,18 +416,13 @@ export default function App() {
                 {!sidebarOpen && (
                   <button
                     className="ghost icon-btn sidebar-toggle"
-                    title="Show sidebar (⌘\)"
+                    title={`Show sidebar (${MOD}\\)`}
                     onClick={() => setSidebarOpen(true)}
                   >
                     <IconSidebar />
                   </button>
                 )}
                 <div className="crumbs">
-                  {crumbs.map((c) => (
-                    <span key={c.id}>
-                      <a onClick={() => open(c.id)}>{c.icon} {c.title || "Untitled"}</a> /{" "}
-                    </span>
-                  ))}
                   <span>{pages.find((p) => p.id === current.id)?.title || "Untitled"}</span>
                 </div>
               </div>
@@ -342,6 +430,14 @@ export default function App() {
                 <div className="saved">
                   {saved ? `Saved locally · ${new Date(saved).toLocaleTimeString()}` : "Stored on this device"}
                 </div>
+                {themeButton}
+                <button
+                  className={`ghost icon-btn collab-btn ${aiOpen ? "active" : ""}`}
+                  onClick={() => setAiOpen((o) => !o)}
+                  title={`AI assistant (${MOD}J)`}
+                >
+                  <IconSpark /> <span>AI</span>
+                </button>
                 <button
                   className={`ghost icon-btn collab-btn ${current.roomId ? "active" : ""}`}
                   onClick={() => setCollabOpen(true)}
@@ -359,17 +455,20 @@ export default function App() {
               initialIcon={current.icon}
               initialBlocks={safeParse(current.content)}
               remoteRev={remoteRev}
+              remoteUndoable={remoteUndoable}
+              onAskAi={askAi}
               onSave={(t, i, b) => save(current.id, t, i, b)}
             />
             <SubPages pages={live.filter((p) => p.parentId === current.id)} open={open} create={() => createPage(current.id)} />
           </>
         ) : (
           <div className="empty-state">
+            <div className="empty-theme">{themeButton}</div>
             {!sidebarOpen && (
               <button
                 className="ghost icon-btn sidebar-toggle"
                 style={{ position: "fixed", top: 12, left: 16 }}
-                title="Show sidebar (⌘\)"
+                title={`Show sidebar (${MOD}\\)`}
                 onClick={() => setSidebarOpen(true)}
               >
                 <IconSidebar />
@@ -381,6 +480,15 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {aiUsed.current && <Suspense fallback={null}><AiPanel
+        open={aiOpen}
+        request={askRequest}
+        workspace={workspace}
+        currentPage={current ? { id: current.id, title: pages.find((p) => p.id === current.id)?.title ?? current.title } : null}
+        onOpenPage={open}
+        onClose={() => setAiOpen(false)}
+      /></Suspense>}
 
       {searchOpen && <SearchModal onClose={() => setSearchOpen(false)} onPick={(id) => { open(id); setSearchOpen(false); }} />}
       {trashOpen && (
@@ -513,7 +621,7 @@ function StorageModal({ info, onClose }: { info: StorageInfo | null; onClose: ()
         <h3 className="pad">Local Storage</h3>
         <div className="sync-body">
           <div className="sync-field">
-            <div className="sync-label">Local SQLite Database</div>
+            <div className="sync-label">Database</div>
             <code className="sync-path">{info?.dbPath || "Loading…"}</code>
           </div>
           <div className="sync-field">
@@ -521,7 +629,7 @@ function StorageModal({ info, onClose }: { info: StorageInfo | null; onClose: ()
             <code className="sync-path">{info?.deviceId || "—"}</code>
           </div>
           <p className="muted" style={{ margin: 0 }}>
-            All notes are stored locally on your device. Only pages you explicitly share via <strong>Collaborate</strong> sync P2P via WebRTC.
+            All notes are stored locally on your device. Only pages you explicitly share via <strong>Collaborate</strong> sync P2P via WebRTC. If you use the AI assistant, the notes it reads are sent to Anthropic.
           </p>
         </div>
       </div>
