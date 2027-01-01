@@ -49,35 +49,66 @@ export function blockToMarkdown(b: Block): string {
   }
 }
 
+const LANG_ALIAS: Record<string, string> = {
+  js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript",
+  ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript",
+  py: "python", python3: "python",
+  rs: "rust",
+  golang: "go",
+  htm: "html", xml: "html", svg: "html",
+  scss: "css", sass: "css", less: "css",
+  sh: "bash", shell: "bash", zsh: "bash", console: "bash", terminal: "bash",
+  jsonc: "json", json5: "json",
+  txt: "plaintext", text: "plaintext", plain: "plaintext", "": "plaintext",
+};
+const normLang = (raw: string) => {
+  const k = raw.toLowerCase();
+  return LANG_ALIAS[k] ?? k;
+};
+
 const splitRow = (line: string) =>
   line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/)
-    .map((c) => inlineMdToHtml(c.trim().replace(/\\\|/g, "|")));
+    .map((c) => c.trim().replace(/\\\|/g, "|").split(/<br\s*\/?>/i).map(inlineMdToHtml).join("<br>"));
 
 export function markdownToBlocks(md: string): Block[] {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const out: Block[] = [];
-  const add = (type: BlockType, text = "", extra: Partial<Block> = {}) =>
+  let listIndents: number[] = [];
+  const add = (type: BlockType, text = "", extra: Partial<Block> = {}) => {
+    listIndents = [];
     out.push({ ...newBlock(type, inlineMdToHtml(text)), ...extra });
+  };
+  const addHtml = (type: BlockType, html: string, extra: Partial<Block> = {}) => {
+    listIndents = [];
+    out.push({ ...newBlock(type, html), ...extra });
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line.trim()) continue;
     let m: RegExpMatchArray | null;
 
-    if ((m = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#-]*)/))) {
-      const fence = m[1];
+    // Fenced code blocks (``` or ~~~); ignore single-line inline code like ```foo```.
+    if ((m = line.match(/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)(.*)$/)) && !(m[2][0] === "`" && (m[3] + m[4]).includes("`"))) {
+      listIndents = [];
+      const pad = m[1];
+      const fence = m[2];
+      const closeRe = new RegExp(`^\\s*${fence[0]}{${fence.length},}\\s*$`);
       const body: string[] = [];
-      while (++i < lines.length && !(lines[i].trim().startsWith(fence) && !lines[i].trim().slice(fence.length).trim())) {
-        body.push(lines[i]);
+      while (++i < lines.length && !closeRe.test(lines[i])) {
+        const cur = lines[i];
+        body.push(pad && cur.startsWith(pad) ? cur.slice(pad.length) : cur);
       }
-      const lang = m[2].toLowerCase();
-      if (lang === "kanban") add("kanban", "", { meta: JSON.stringify(boardFromMarkdown(body.join("\n"))) });
+      const rawLang = m[3].toLowerCase();
+      if (rawLang === "kanban") add("kanban", "", { meta: JSON.stringify(boardFromMarkdown(body.join("\n"))) });
       else {
         const block = newBlock("code", body.join("\n"));
-        out.push({ ...block, meta: JSON.stringify({ lang: lang || "plaintext", theme: "dark" }) });
+        out.push({ ...block, meta: JSON.stringify({ lang: normLang(rawLang), theme: "dark" }) });
       }
       continue;
     }
+
+    // Markdown tables.
     if (line.includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "") && lines[i + 1].includes("|")) {
       const head = splitRow(line);
       const rows = [head];
@@ -89,26 +120,67 @@ export function markdownToBlocks(md: string): Block[] {
       add("table", "", { meta: JSON.stringify(rows) });
       continue;
     }
-    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { add("divider"); continue; }
-    if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
-      add(`h${Math.min(3, m[1].length)}` as BlockType, m[2]);
+
+    // Horizontal dividers (---, ***, ___).
+    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) { add("divider"); continue; }
+
+    // ATX headings (# .. ######).
+    if ((m = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/))) {
+      const heading = m[2].replace(/\s+#+\s*$/, "").trim();
+      add(`h${Math.min(3, m[1].length)}` as BlockType, heading);
       continue;
     }
+
+    // Standalone Markdown image: ![caption](https://... or data:image/...)
+    if ((m = line.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/)) && /^(?:https?:\/\/|data:image\/)/i.test(m[2])) {
+      add("image", "", { meta: JSON.stringify({ src: m[2], caption: m[1].trim() }) });
+      continue;
+    }
+
+    // Bulleted, numbered, and task lists (supports both 2-space and 4-space nesting).
     if ((m = line.match(/^(\s*)(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
-      const indent = Math.min(8, Math.floor(m[1].replace(/\t/g, "  ").length / 2)) || undefined;
-      const todo = m[2] ? null : m[3].match(/^\[([ xX]?)\]\s+(.*)$/);
+      const spaces = m[1].replace(/\t/g, "  ").length;
+      if (!listIndents.length && spaces > 0) {
+        const lvl = Math.min(8, Math.floor(spaces / 2));
+        listIndents = Array.from({ length: lvl + 1 }, (_, k) => (k === lvl ? spaces : k * 2));
+      } else {
+        while (listIndents.length && listIndents[listIndents.length - 1] > spaces) listIndents.pop();
+        if (!listIndents.length || listIndents[listIndents.length - 1] < spaces) listIndents.push(spaces);
+      }
+      const indent = Math.min(8, listIndents.length - 1) || undefined;
+      const todo = m[2] ? null : m[3].match(/^\[([ xX]?)\](?:\s+(.*)|$)/);
       const pos = indent ? { indent } : {};
-      if (todo) add("todo", todo[2], { checked: todo[1].toLowerCase() === "x", ...pos });
-      else add(m[2] ? "number" : "bullet", m[3], pos);
+      if (todo) out.push({ ...newBlock("todo", inlineMdToHtml(todo[2] ?? "")), checked: todo[1].toLowerCase() === "x", ...pos });
+      else out.push({ ...newBlock(m[2] ? "number" : "bullet", inlineMdToHtml(m[3])), ...pos });
       continue;
     }
-    if ((m = line.match(/^>\s*\[!(\w+)\]\s*(.*)$/))) {
-      let text = m[2];
-      while (!text && /^>/.test(lines[i + 1] ?? "")) text = lines[++i].replace(/^>\s?/, "");
-      add(/WARNING|CAUTION|IMPORTANT/i.test(m[1]) ? "warning" : "callout", text);
+
+    // GitHub / Obsidian callouts: > [!NOTE], > [!WARNING], etc. (single or multi-line).
+    if ((m = line.match(/^\s*>\s*\[!(\w+)\]\s*(.*)$/))) {
+      const parts: string[] = [];
+      if (m[2].trim()) parts.push(m[2].trim());
+      while (i + 1 < lines.length && /^\s*>/.test(lines[i + 1]) && !/^\s*>\s*\[!\w+\]/.test(lines[i + 1])) {
+        parts.push(lines[++i].replace(/^\s*>\s?/, ""));
+      }
+      while (parts.length && !parts[0].trim()) parts.shift();
+      while (parts.length && !parts[parts.length - 1].trim()) parts.pop();
+      addHtml(/WARNING|CAUTION|IMPORTANT/i.test(m[1]) ? "warning" : "callout", parts.map(inlineMdToHtml).join("<br>"));
       continue;
     }
-    if ((m = line.match(/^>\s?(.*)$/))) { add("quote", m[1]); continue; }
+
+    // Blockquotes (joins consecutive > lines into one quote block).
+    if ((m = line.match(/^\s*>\s?(.*)$/))) {
+      const parts: string[] = [m[1]];
+      while (i + 1 < lines.length && /^\s*>/.test(lines[i + 1]) && !/^\s*>\s*\[!\w+\]/.test(lines[i + 1])) {
+        parts.push(lines[++i].replace(/^\s*>\s?/, ""));
+      }
+      while (parts.length && !parts[0].trim()) parts.shift();
+      while (parts.length && !parts[parts.length - 1].trim()) parts.pop();
+      addHtml("quote", parts.map(inlineMdToHtml).join("<br>"));
+      continue;
+    }
+
+    // Notetion custom blocks ([toggle], [calc], [pomodoro], [habit], [progress]).
     if ((m = line.match(/^\[(toggle|calc|pomodoro|habit|progress)(?:\s+(\d+)%)?\]\s*(.*)$/i))) {
       const type = m[1].toLowerCase() as BlockType;
       const extra: Partial<Block> = {};
@@ -122,6 +194,33 @@ export function markdownToBlocks(md: string): Block[] {
       add(type, m[3], extra);
       continue;
     }
+
+    // HTML <details><summary>...</summary>...</details> -> toggle block.
+    if (/^\s*<details(?:\s[^>]*)?>/i.test(line)) {
+      let end = i;
+      while (end < lines.length && !/<\/details>/i.test(lines[end])) end++;
+      if (end < lines.length) {
+        const raw = lines.slice(i, end + 1).join("\n");
+        const sum = raw.match(/<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>/i);
+        const title = sum ? sum[1].replace(/<[^>]+>/g, "").trim() : "Details";
+        const body = raw
+          .replace(/^\s*<details(?:\s[^>]*)?>/i, "")
+          .replace(/<\/details>\s*$/i, "")
+          .replace(/<summary(?:\s[^>]*)?>[\s\S]*?<\/summary>/i, "")
+          .trim();
+        add("toggle", title, { checked: true, meta: body });
+        i = end;
+        continue;
+      }
+    }
+
+    // Setext H1 (Title followed by ===).
+    if (/^\s*={3,}\s*$/.test(lines[i + 1] ?? "")) {
+      add("h1", line.trim());
+      i++;
+      continue;
+    }
+
     add("p", line.trim());
   }
   return out;

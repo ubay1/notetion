@@ -8,7 +8,7 @@ import KanbanBlock from "./Kanban";
 import { blockToMarkdown, markdownToBlocks } from "./markdown";
 import Mermaid, { MERMAID_SAMPLE, mermaidToPng } from "./Mermaid";
 import { MOD } from "./theme";
-import { dropLeadingText, escapeHtml, htmlToText, sanitizeHtml } from "./richtext";
+import { dropLeadingText, escapeHtml, htmlToText, inlineMdToHtml, sanitizeHtml } from "./richtext";
 import {
   EmojiDisplay,
   IconAlert,
@@ -188,7 +188,7 @@ interface EditableProps extends Omit<React.HTMLAttributes<HTMLDivElement>, "onIn
   elRef?: (el: HTMLDivElement | null) => void;
   plain?: boolean;
 }
-function Editable({ text, onText, placeholder, elRef, className, plain, ...rest }: EditableProps) {
+function Editable({ text, onText, placeholder, elRef, className, plain, onClick, ...rest }: EditableProps) {
   const ref = useRef<HTMLDivElement>(null);
   const applied = useRef<{ text: string; html: string } | null>(null);
   useLayoutEffect(() => {
@@ -218,6 +218,17 @@ function Editable({ text, onText, placeholder, elRef, className, plain, ...rest 
       suppressContentEditableWarning
       spellCheck
       data-placeholder={placeholder}
+      onClick={(e) => {
+        onClick?.(e);
+        if (e.defaultPrevented) return;
+        if (e.metaKey || e.ctrlKey) {
+          const link = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>("a[href]");
+          if (link?.href) {
+            e.preventDefault();
+            window.open(link.href, "_blank", "noopener,noreferrer");
+          }
+        }
+      }}
       onInput={(e) => onText(plain ? readText(e.currentTarget) : readHtml(e.currentTarget), e.currentTarget)}
     />
   );
@@ -669,6 +680,55 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       if (el.closest(".page-header") || titleRef.current?.contains(el)) return "title";
       return el.closest<HTMLElement>("[data-block-id]")?.dataset.blockId ?? null;
     };
+    const insertMarkdownBlocks = (made: Block[], targetId: string | null) => {
+      if (!made.length) return;
+      const cur = prevSnap.current;
+      const bs = cur.blocks;
+      let before: Block[];
+      let after: Block[];
+      if (selectedIdsRef.current.size > 0) {
+        const ids = selectedIdsRef.current;
+        const firstIdx = bs.findIndex((b) => ids.has(b.id));
+        const remaining = bs.filter((b) => !ids.has(b.id));
+        const at = firstIdx < 0 ? remaining.length : Math.min(firstIdx, remaining.length);
+        before = remaining.slice(0, at);
+        after = remaining.slice(at);
+        setSelectedIds(new Set());
+      } else {
+        const at = targetId === "title" ? -1 : bs.findIndex((b) => b.id === targetId);
+        const target = bs[at];
+        before = bs.slice(0, at + 1);
+        after = bs.slice(at + 1);
+        if (at < 0 && targetId !== "title") {
+          const tail = bs[bs.length - 1];
+          before = tail?.type === "p" && !htmlToText(tail.text).trim() ? bs.slice(0, -1) : bs;
+          after = [];
+        } else if (target?.type === "p" && !htmlToText(target.text).trim()) {
+          before = before.slice(0, -1);
+        }
+      }
+      const last = made[made.length - 1];
+      let focusId: string | null = null;
+      let focusOffset = 0;
+      if (!after.length && hasNoCaret(last)) {
+        const tail = newBlock();
+        after = [tail];
+        focusId = tail.id;
+      } else if (!hasNoCaret(last)) {
+        focusId = last.id;
+        focusOffset = last.type === "code" ? last.text.length : htmlToText(last.text).length;
+      } else {
+        const lastEditable = [...made].reverse().find((x) => !hasNoCaret(x));
+        if (lastEditable) {
+          focusId = lastEditable.id;
+          focusOffset = lastEditable.type === "code" ? lastEditable.text.length : htmlToText(lastEditable.text).length;
+        }
+      }
+      pushHistory(cur, true);
+      skipHistoryOnce.current = true;
+      setBlocks([...before, ...made, ...after]);
+      if (focusId) focus(focusId, focusOffset);
+    };
     const onPasteImage = (e: ClipboardEvent) => {
       const found = e.clipboardData && imageTarget(e);
       if (found === undefined || !e.clipboardData) return;
@@ -681,9 +741,25 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
         insertImages(images, targetId, !!el?.closest(".image-placeholder"));
         return;
       }
+      // Pasting Markdown when blocks are selected or when focus is on the canvas (not inside an editable).
+      const editable = el?.closest<HTMLElement>("[contenteditable]:not([contenteditable=false])");
+      if (
+        selectedIdsRef.current.size > 0 ||
+        (!editable && found !== "title" && !el?.closest(".table-block, .kanban-block, .drawing-block"))
+      ) {
+        const plain = e.clipboardData.getData("text/plain");
+        if (plain) {
+          const made = markdownToBlocks(plain);
+          if (made.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            insertMarkdownBlocks(made, targetId);
+            return;
+          }
+        }
+      }
       // Some webviews don't expose the picture and insert a bare <img> into the text, which would
       // be stripped on save. Move those into blocks of their own.
-      const editable = el?.closest<HTMLElement>("[contenteditable]:not([contenteditable=false])");
       if (!editable) return;
       setTimeout(() => {
         const stray = Array.from(editable.querySelectorAll("img"));
@@ -702,9 +778,22 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
       if (!hasFiles(e)) return;
       e.preventDefault(); // otherwise the browser leaves the app to open the file
       const found = imageTarget(e);
+      if (found === undefined) return;
+      const targetId = found ?? blockIdAtY(e.clientY);
       const images = imageFiles(e.dataTransfer!);
-      if (found === undefined || !images.length) return;
-      insertImages(images, found ?? blockIdAtY(e.clientY), !!(e.target as Element).closest?.(".image-placeholder"));
+      if (images.length) {
+        insertImages(images, targetId, !!(e.target as Element).closest?.(".image-placeholder"));
+        return;
+      }
+      const mdFiles = Array.from(e.dataTransfer?.files ?? []).filter(
+        (f) => /\.(md|markdown)$/i.test(f.name) || f.type === "text/markdown",
+      );
+      if (mdFiles.length) {
+        void Promise.all(mdFiles.map((f) => f.text())).then((texts) => {
+          const made = markdownToBlocks(texts.join("\n\n"));
+          if (made.length) insertMarkdownBlocks(made, targetId);
+        });
+      }
     };
 
     window.addEventListener("paste", onPasteImage, true);
@@ -1280,41 +1369,135 @@ export default function Editor({ initialTitle, initialIcon, initialBlocks, remot
     const el = e.currentTarget;
     const plain = e.clipboardData.getData("text/plain");
     if (!plain) return;
-    // A fenced code block (say, a Mermaid diagram from an AI chat) becomes a code block, not loose lines.
-    if (/^\s*```[^`]*\n```\s*$/.test(plain.replace(/\r\n?/g, "\n"))) {
+
+    // Free-form power blocks (calc, secret, pomodoro, habit, progress) keep literal plain text.
+    if (NO_SHORTCUT_TYPES.includes(b.type)) {
+      const lines = plain
+        .replace(/\r\n?/g, "\n")
+        .split(/\n+/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0);
       e.preventDefault();
-      const made = markdownToBlocks(plain);
-      const replace = b.type === "p" && !readText(el);
+      if (lines.length <= 1) {
+        document.execCommand("insertText", false, plain.replace(/\r\n?/g, " "));
+        return;
+      }
+      const { head: before, tail: after } = splitAtSelection(el);
+      const extraBlocks = lines.slice(1).map((line, idx) =>
+        newBlock("p", escapeHtml(line) + (idx === lines.length - 2 ? after : "")),
+      );
+      const lastBlock = extraBlocks[extraBlocks.length - 1];
+      const lastOffset = lines[lines.length - 1].length;
+      pushHistory(prevSnap.current, true);
+      skipHistoryOnce.current = true;
       setBlocks((bs) => {
         const idx = bs.findIndex((x) => x.id === b.id);
-        return idx < 0 ? bs : [...bs.slice(0, replace ? idx : idx + 1), ...made, ...bs.slice(idx + 1)];
+        if (idx < 0) return bs;
+        const head = { ...bs[idx], text: before + escapeHtml(lines[0]) };
+        return [...bs.slice(0, idx), head, ...extraBlocks, ...bs.slice(idx + 1)];
       });
-      focus(made[0].id);
+      focus(lastBlock.id, lastOffset);
       return;
     }
-    const lines = plain
-      .replace(/\r\n?/g, "\n")
-      .split(/\n+/)
-      .map((l) => l.trimEnd())
-      .filter((l) => l.trim().length > 0);
-    e.preventDefault();
-    if (lines.length <= 1) {
-      document.execCommand("insertText", false, plain.replace(/\r\n?/g, " "));
+
+    const hasNewline = /[\r\n]/.test(plain);
+    if (!hasNewline && !plain.trim()) {
+      e.preventDefault();
+      document.execCommand("insertText", false, plain);
       return;
     }
+
     const { head: before, tail: after } = splitAtSelection(el);
-    const extraBlocks = lines.slice(1).map((line, idx) =>
-      newBlock("p", escapeHtml(line) + (idx === lines.length - 2 ? after : "")),
-    );
-    const lastBlock = extraBlocks[extraBlocks.length - 1];
-    const lastOffset = lines[lines.length - 1].length;
+    const isEmptyBlock = !before && !after;
+    const curBlocks = prevSnap.current.blocks;
+    const idx = curBlocks.findIndex((x) => x.id === b.id);
+    if (idx < 0) return;
+
+    const mergeInline = (html: string) => {
+      e.preventDefault();
+      const merged = before + html + after;
+      const offset = htmlToText(before + html).length;
+      pushHistory(prevSnap.current, true);
+      skipHistoryOnce.current = true;
+      setBlocks((bs) => bs.map((x) => (x.id === b.id ? { ...x, text: merged } : x)));
+      focus(b.id, offset);
+    };
+
+    // Single-line paste inside existing text stays inline (with inline Markdown formatting).
+    if (!hasNewline && !isEmptyBlock) {
+      mergeInline(inlineMdToHtml(plain));
+      return;
+    }
+
+    const made = markdownToBlocks(plain);
+    if (!made.length) {
+      e.preventDefault();
+      return;
+    }
+
+    // Single paragraph (plain text or inline Markdown): merge into current block without losing spaces.
+    if (made.length === 1 && made[0].type === "p") {
+      mergeInline(hasNewline ? made[0].text : inlineMdToHtml(plain));
+      return;
+    }
+
+    e.preventDefault();
+    const replacement: Block[] = [];
+    if (isEmptyBlock) {
+      if (b.type !== "p" && made[0].type === "p") {
+        replacement.push({ ...b, text: made[0].text }, ...made.slice(1));
+      } else {
+        replacement.push(...made);
+      }
+    } else {
+      if (before) {
+        if (made[0].type === "p") replacement.push({ ...b, text: before + made[0].text }, ...made.slice(1));
+        else replacement.push({ ...b, text: before }, ...made);
+      } else {
+        replacement.push(...made);
+      }
+    }
+
+    const last = replacement[replacement.length - 1];
+    let focusId: string | null = last.id;
+    let focusOffset = last.type === "code" ? last.text.length : htmlToText(last.text).length;
+
+    if (after) {
+      if (!hasNoCaret(last) && last.type !== "code") {
+        focusOffset = htmlToText(last.text).length;
+        replacement[replacement.length - 1] = { ...last, text: last.text + after };
+        focusId = last.id;
+      } else {
+        const tailBlock = newBlock("p", after);
+        replacement.push(tailBlock);
+        focusId = tailBlock.id;
+        focusOffset = 0;
+      }
+    } else if (hasNoCaret(last)) {
+      if (idx === curBlocks.length - 1) {
+        const tailBlock = newBlock();
+        replacement.push(tailBlock);
+        focusId = tailBlock.id;
+        focusOffset = 0;
+      } else if (!hasNoCaret(curBlocks[idx + 1])) {
+        focusId = curBlocks[idx + 1].id;
+        focusOffset = 0;
+      } else {
+        const lastEditable = [...replacement].reverse().find((x) => !hasNoCaret(x));
+        focusId = lastEditable?.id ?? null;
+        focusOffset = lastEditable
+          ? lastEditable.type === "code" ? lastEditable.text.length : htmlToText(lastEditable.text).length
+          : 0;
+      }
+    }
+
+    pushHistory(prevSnap.current, true);
+    skipHistoryOnce.current = true;
     setBlocks((bs) => {
-      const idx = bs.findIndex((x) => x.id === b.id);
-      if (idx < 0) return bs;
-      const head = { ...bs[idx], text: before + escapeHtml(lines[0]) };
-      return [...bs.slice(0, idx), head, ...extraBlocks, ...bs.slice(idx + 1)];
+      const at = bs.findIndex((x) => x.id === b.id);
+      return at < 0 ? bs : [...bs.slice(0, at), ...replacement, ...bs.slice(at + 1)];
     });
-    focus(lastBlock.id, lastOffset);
+    if (focusId) focus(focusId, focusOffset);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, b: Block, index: number) => {

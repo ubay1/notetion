@@ -211,6 +211,12 @@ kbd { margin-left: auto; font-size: 11px; color: var(--muted); }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em;
   background: var(--hover); color: #eb5757; padding: 1px 5px; border-radius: 4px;
 }
+.editable a {
+  color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.editable mark {
+  background: rgba(255, 212, 59, 0.35); color: inherit; padding: 0 2px; border-radius: 3px;
+}
 .editable.empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; position: absolute; }
 .editable.content.empty:not(:focus)::before { content: ""; }
 .title { font-size: 40px; font-weight: 700; line-height: 1.2; padding: 4px 0; position: relative; }
